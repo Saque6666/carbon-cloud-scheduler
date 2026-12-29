@@ -103,6 +103,19 @@ function sendJson(res, status, obj) {
   res.end(body);
 }
 
+// Human-readable UTC timestamp for server-generated text (history, audit,
+// alerts): "29 Dec 2026, 11:00 UTC". Never embed a raw ISO string in text
+// the UI renders — the browser formats its own timestamps in the user's
+// timezone, server text cannot, so it uses UTC and says so.
+function fmtUTC(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso ?? "");
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: "UTC", day: "numeric", month: "short", year: "numeric",
+    hour: "2-digit", minute: "2-digit", hour12: false,
+  }).format(d) + " UTC";
+}
+
 function sendHtml(res, status, html) {
   res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", "Content-Length": Buffer.byteLength(html) });
   res.end(html);
@@ -824,14 +837,14 @@ async function apiWorkloadSchedule(req, res, auth, id) {
   workload.co2AvoidedG = result.co2AvoidedG;
   workload.status = "scheduled";
   addHistory(workload, wasScheduled ? "rescheduled" : "scheduled",
-    `${wasScheduled ? "Re-scheduled" : "Scheduled"} in ${REGIONS[result.region].label} from ${result.startISO} to ${result.endISO} · Green Score ${result.greenScore} · saved $${result.moneySaved.toFixed(2)} and ${result.co2AvoidedG} g CO₂ vs running now`);
+    `${wasScheduled ? "Re-scheduled" : "Scheduled"} in ${REGIONS[result.region].label} from ${fmtUTC(result.startISO)} to ${fmtUTC(result.endISO)} · Green Score ${result.greenScore} · saved $${result.moneySaved.toFixed(2)} and ${result.co2AvoidedG} g CO₂ vs running now`);
   workloads[id] = workload;
   await writeCollection("workloads", workloads);
   await addAudit(req, auth.user, wasScheduled ? "rescheduled" : "scheduled", id, workload.name,
-    `${wasScheduled ? "Re-scheduled" : "Scheduled"} in ${REGIONS[result.region].label} from ${result.startISO} to ${result.endISO} · Green Score ${result.greenScore} · saved $${result.moneySaved.toFixed(2)} and ${result.co2AvoidedG} g CO₂ vs running now in ${REGIONS[result.baselineRegion].label}`);
+    `${wasScheduled ? "Re-scheduled" : "Scheduled"} in ${REGIONS[result.region].label} from ${fmtUTC(result.startISO)} to ${fmtUTC(result.endISO)} · Green Score ${result.greenScore} · saved $${result.moneySaved.toFixed(2)} and ${result.co2AvoidedG} g CO₂ vs running now in ${REGIONS[result.baselineRegion].label}`);
   if (wasScheduled) {
     await createAlert(auth.user.id, "rescheduled", "Workload rescheduled",
-      `"${workload.name}" was rescheduled to ${REGIONS[result.region].label} starting ${new Date(result.startISO).toLocaleString()} (Green Score ${result.greenScore}).`);
+      `"${workload.name}" was rescheduled to ${REGIONS[result.region].label} starting ${fmtUTC(result.startISO)} (Green Score ${result.greenScore}).`);
   }
   await checkBudgetAlerts(auth.user.id);
   sendJson(res, 200, { workload, result });

@@ -207,6 +207,16 @@ test("Defect 5: the recommendation card formats every timestamp and shows the ze
 
 // --- Defect 6: account deletion blocked by a native prompt -------------------
 
+test("Defect 5: server-generated history/audit text formats timestamps, never raw ISO", () => {
+  const serverJs = fs.readFileSync(path.join(ROOT, "src/server.mjs"), "utf8");
+  assert.ok(serverJs.includes("from ${fmtUTC(result.startISO)} to ${fmtUTC(result.endISO)}"),
+    "the scheduled history/audit detail must format the window as human-readable UTC");
+  assert.ok(!serverJs.includes("from ${result.startISO} to ${result.endISO}"),
+    "no history/audit detail may embed a raw ISO timestamp");
+  assert.ok(!serverJs.includes("new Date(result.startISO).toLocaleString()"),
+    "the reschedule alert must use the labelled UTC format, not the server's locale string");
+});
+
 test("Defect 6: account deletion uses an in-page dialog — no native prompt() anywhere", () => {
   const settings = pages.settings();
   assert.ok(settings.includes('id="delete-account-modal"'), "Settings needs the in-page delete-account dialog");
