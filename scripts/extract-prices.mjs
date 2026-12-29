@@ -73,6 +73,7 @@ async function extract() {
   // filters (from the products section); prices come from terms.OnDemand.
   const wanted = new Map();
   let mode = "seek-products"; // seek-products | in-products | seek-ondemand | in-ondemand | done
+  let headerVersion = null;
   let productsSeen = 0;
   let termsSeen = 0;
   let bytesRead = 0;
@@ -88,14 +89,18 @@ async function extract() {
   function pump() {
     for (;;) {
       if (mode === "seek-products") {
-        const marker = '"products":{';
-        const i = buf.indexOf(marker);
-        if (i === -1) {
-          // Keep only a marker-length tail in case the marker is split.
-          if (buf.length > marker.length) consumePrefix(buf.length - marker.length + 1);
+        if (!headerVersion) {
+          const vm = buf.match(/"version"\s*:\s*"([^"]+)"/);
+          if (vm) headerVersion = vm[1];
+        }
+        // Files are pretty-printed: "products" : { — match with whitespace.
+        const m = buf.match(/"products"\s*:\s*\{/);
+        if (!m) {
+          // Keep a tail in case the marker is split across chunks.
+          if (buf.length > 64) consumePrefix(buf.length - 64);
           return false;
         }
-        consumePrefix(i + marker.length);
+        consumePrefix(m.index + m[0].length);
         mode = "in-products";
         continue;
       }
@@ -116,7 +121,7 @@ async function extract() {
           throw new Error(`unexpected char in ${mode}: ${JSON.stringify(buf.slice(0, 40))}`);
         }
         // Entry: "KEY": {...}
-        const keyMatch = buf.match(/^"([^"]+)":\s*\{/);
+        const keyMatch = buf.match(/^"([^"]+)"\s*:\s*\{/);
         if (!keyMatch) {
           if (buf.length < 4096) return false; // key/object split across chunks
           throw new Error(`cannot parse entry in ${mode}: ${JSON.stringify(buf.slice(0, 80))}`);
@@ -169,13 +174,13 @@ async function extract() {
         continue;
       }
       if (mode === "seek-ondemand") {
-        const marker = '"terms":{"OnDemand":{';
-        const i = buf.indexOf(marker);
-        if (i === -1) {
-          if (buf.length > marker.length) consumePrefix(buf.length - marker.length + 1);
+        // "OnDemand" : { — whitespace-tolerant; unique within the file.
+        const m = buf.match(/"OnDemand"\s*:\s*\{/);
+        if (!m) {
+          if (buf.length > 64) consumePrefix(buf.length - 64);
           return false;
         }
-        consumePrefix(i + marker.length);
+        consumePrefix(m.index + m[0].length);
         mode = "in-ondemand";
         continue;
       }
@@ -196,13 +201,9 @@ async function extract() {
   pump();
   console.log(`\n${regionId}: done, ${(bytesRead / 1048576).toFixed(1)} MB, ${productsSeen} products, ${termsSeen} terms, ${wanted.size} matching SKUs, ${Object.values(prices).filter((p) => typeof p[regionId] === "number").length}/6 prices`);
 
-  // Offer version from the downloaded index, when available.
-  let offerVersion = base?.offerVersion || null;
-  const indexPath = process.env.PRICE_INDEX_JSON || new URL("../.price-cache/index.json", import.meta.url).pathname;
-  try {
-    const idx = JSON.parse(fs.readFileSync(indexPath, "utf8"));
-    if (idx.version) offerVersion = idx.version;
-  } catch { /* keep previous version */ }
+  // Offer version from this region file's own header ("version" near the
+  // top). The service offer index is 9.3 GB and is never downloaded.
+  let offerVersion = headerVersion || base?.offerVersion || null;
 
   const missing = INSTANCE_TYPES.filter((it) => typeof prices[it][regionId] !== "number");
   if (missing.length) console.warn(`${regionId}: missing cells (left null, never invented): ${missing.join(", ")}`);
@@ -214,7 +215,7 @@ async function extract() {
     instanceTypes,
     prices,
     evidence: {
-      indexUrl: "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/index.json",
+      indexUrl: "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/index.json (not downloaded — 9.3 GB; region files use the known URL pattern)",
       regionFile: `https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/${regionId}/index.json`,
       ...(base?.fetchedAt ? { mergedFrom: base.fetchedAt } : {}),
       extractedInMs: Date.now() - started,

@@ -14,12 +14,10 @@ LOG_PREFIX="[prices]"
 REGIONS="ap-south-1 eu-west-1 us-east-1 eu-west-2 ap-southeast-1 us-west-1 us-west-2 eu-central-1 ap-northeast-1 ap-southeast-2 eu-west-3"
 mkdir -p "$CACHE"
 
-echo "$LOG_PREFIX downloading offer index..."
-curl -sS --retry 5 --retry-all-errors --retry-delay 5 --max-time 300 \
-  -o "$CACHE/index.json" \
-  "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/index.json" \
-  || { echo "$LOG_PREFIX index download FAILED"; exit 1; }
-echo "$LOG_PREFIX index OK ($(stat -c%s "$CACHE/index.json") bytes)"
+# NOTE: the service offer index is 9.3 GB and is never downloaded.
+# Region files live at the known URL pattern
+# .../AmazonEC2/current/<region>/index.json and each carries its own
+# "version", which the extractor records.
 
 # Regions already in prices.json are skipped (merge mode).
 already_done() {

@@ -1,0 +1,117 @@
+{
+  "source": "AWS Price List bulk data (https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/index.json)",
+  "fetchedAt": "2026-12-29T08:01:10.992Z",
+  "offerVersion": "20261228235659",
+  "instanceTypes": {
+    "r5.large": {
+      "vcpus": 2,
+      "memoryGiB": 16
+    },
+    "c5.large": {
+      "vcpus": 2,
+      "memoryGiB": 4
+    },
+    "g4dn.xlarge": {
+      "vcpus": 4,
+      "memoryGiB": 16
+    },
+    "t3.small": {
+      "vcpus": 2,
+      "memoryGiB": 2
+    },
+    "t3.medium": {
+      "vcpus": 2,
+      "memoryGiB": 4
+    },
+    "m5.large": {
+      "vcpus": 2,
+      "memoryGiB": 8
+    }
+  },
+  "prices": {
+    "t3.small": {
+      "eu-west-2": 0.0236,
+      "us-east-1": 0.0208,
+      "us-west-1": 0.0248,
+      "ap-southeast-1": 0.0264,
+      "eu-central-1": 0.024,
+      "us-west-2": 0.0208,
+      "ap-southeast-2": 0.0264,
+      "ap-northeast-1": 0.0272,
+      "eu-west-3": 0.0236,
+      "ap-south-1": 0.0224,
+      "eu-west-1": 0.0228
+    },
+    "t3.medium": {
+      "eu-west-2": 0.0472,
+      "us-east-1": 0.0416,
+      "us-west-1": 0.0496,
+      "ap-southeast-1": 0.0528,
+      "eu-central-1": 0.048,
+      "us-west-2": 0.0416,
+      "ap-southeast-2": 0.0528,
+      "ap-northeast-1": 0.0544,
+      "eu-west-3": 0.0472,
+      "ap-south-1": 0.0448,
+      "eu-west-1": 0.0456
+    },
+    "c5.large": {
+      "eu-west-2": 0.101,
+      "us-east-1": 0.085,
+      "us-west-1": 0.106,
+      "ap-southeast-1": 0.098,
+      "eu-central-1": 0.097,
+      "us-west-2": 0.085,
+      "ap-southeast-2": 0.111,
+      "ap-northeast-1": 0.107,
+      "eu-west-3": 0.101,
+      "ap-south-1": 0.085,
+      "eu-west-1": 0.096
+    },
+    "m5.large": {
+      "eu-west-2": 0.111,
+      "us-east-1": 0.096,
+      "us-west-1": 0.112,
+      "ap-southeast-1": 0.12,
+      "eu-central-1": 0.115,
+      "us-west-2": 0.096,
+      "ap-southeast-2": 0.12,
+      "ap-northeast-1": 0.124,
+      "eu-west-3": 0.112,
+      "ap-south-1": 0.101,
+      "eu-west-1": 0.107
+    },
+    "r5.large": {
+      "eu-west-2": 0.148,
+      "us-east-1": 0.126,
+      "us-west-1": 0.14,
+      "ap-southeast-1": 0.152,
+      "eu-central-1": 0.152,
+      "us-west-2": 0.126,
+      "ap-southeast-2": 0.151,
+      "ap-northeast-1": 0.152,
+      "eu-west-3": 0.148,
+      "ap-south-1": 0.13,
+      "eu-west-1": 0.141
+    },
+    "g4dn.xlarge": {
+      "eu-west-2": 0.615,
+      "us-east-1": 0.526,
+      "us-west-1": 0.631,
+      "ap-southeast-1": 0.736,
+      "eu-central-1": 0.658,
+      "us-west-2": 0.526,
+      "ap-southeast-2": 0.684,
+      "ap-northeast-1": 0.71,
+      "eu-west-3": 0.615,
+      "ap-south-1": 0.579,
+      "eu-west-1": 0.587
+    }
+  },
+  "evidence": {
+    "indexUrl": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/index.json (not downloaded — 9.3 GB; region files use the known URL pattern)",
+    "regionFile": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/eu-west-1/index.json",
+    "mergedFrom": "2026-12-29T08:00:22.054Z",
+    "extractedInMs": 3068
+  }
+}

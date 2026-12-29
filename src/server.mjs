@@ -726,6 +726,7 @@ async function apiWindows(req, res, auth, url) {
       workloadId,
       windows: windows.slice(0, 60),
       totalWindows: windows.length,
+      unavailableRegions: windows.unavailableRegions || [],
       carbon: Object.fromEntries(Object.entries(intensities.values).map(([r, v]) => [r, { intensity: v.intensity, source: v.source }])),
       liveAvailable: intensities.liveAvailable,
       liveErrors: intensities.liveErrors,

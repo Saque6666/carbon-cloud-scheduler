@@ -238,3 +238,57 @@ test("region preference is respected", () => {
 test("invalid instance type is rejected", () => {
   assert.throws(() => validateWorkload(deferrable({ instanceType: "p4d.24xlarge" })), /Invalid instance type/);
 });
+
+// A region with live carbon data but NO real price for the instance type is
+// skipped, not fatal — the schedule still works across the regions that do
+// have real prices, and the skipped region is reported as unavailable.
+// (This is the bug the parent's test run caught: eu-west-3 live but
+// unpriced failed the whole schedule call with a 400.)
+test("missing price: a live region without a real price is skipped and reported, schedule still succeeds", () => {
+  const partial = JSON.parse(JSON.stringify(TEST_PRICES));
+  delete partial.prices["t3.medium"]["eu-west-1"]; // Ireland live (210 g) but unpriced
+  setPriceTable(partial);
+  try {
+    const result = scheduleWorkload(deferrable(), { now: NOW, overrides: FULL_OVERRIDES, defaultRegion: "ap-southeast-1" });
+    // Same best window as with the full table (us-east-1) — Ireland was
+    // never the winner — but it is now reported as unavailable.
+    assert.equal(result.region, "us-east-1");
+    assert.equal(result.startISO, "2027-01-05T19:00:00.000Z");
+    assert.deepEqual(result.unavailableRegions, [{ region: "eu-west-1", reason: "no-real-price" }]);
+    const wins = candidateWindows(deferrable(), { now: NOW, overrides: FULL_OVERRIDES });
+    assert.ok(wins.length > 0);
+    assert.ok(wins.every((w) => w.region !== "eu-west-1"));
+    assert.deepEqual(wins.unavailableRegions, [{ region: "eu-west-1", reason: "no-real-price" }]);
+  } finally {
+    setPriceTable(TEST_PRICES);
+  }
+});
+
+test("missing price: urgent workloads run in the lowest-carbon PRICED live region", () => {
+  const partial = JSON.parse(JSON.stringify(TEST_PRICES));
+  delete partial.prices["t3.medium"]["eu-west-1"];
+  setPriceTable(partial);
+  try {
+    const urgent = { name: "Hot fix deploy", type: "other", class: "urgent", durationHours: 1, computeUnits: 1, instanceType: "t3.medium", regionPreference: "any" };
+    const result = scheduleWorkload(urgent, { now: NOW, overrides: FULL_OVERRIDES, defaultRegion: "ap-southeast-1" });
+    // Ireland (210 g) is skipped for lack of a price; next lowest is N. Virginia (380 g).
+    assert.equal(result.region, "us-east-1");
+    assert.deepEqual(result.unavailableRegions, [{ region: "eu-west-1", reason: "no-real-price" }]);
+  } finally {
+    setPriceTable(TEST_PRICES);
+  }
+});
+
+test("missing price: no priced live region at all refuses with a clear message, never a bare price error", () => {
+  const empty = JSON.parse(JSON.stringify(TEST_PRICES));
+  empty.prices["t3.medium"] = {};
+  setPriceTable(empty);
+  try {
+    assert.throws(
+      () => scheduleWorkload(deferrable(), { now: NOW, overrides: FULL_OVERRIDES, defaultRegion: "ap-southeast-1" }),
+      /No real AWS price is available for t3\.medium/
+    );
+  } finally {
+    setPriceTable(TEST_PRICES);
+  }
+});

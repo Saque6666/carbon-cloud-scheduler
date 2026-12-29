@@ -100,6 +100,27 @@ export function liveRegionIds(overrides = {}) {
   });
 }
 
+// Does a real AWS price exist for this instance type in this region?
+// A missing price is a fact to report, never an exception in the
+// scheduling path: a region without a real price is skipped, not fatal.
+export function hasRealPrice(instanceType, regionId, priceTable) {
+  try {
+    return typeof pricePerHour(instanceType, regionId, priceTable) === "number";
+  } catch {
+    return false;
+  }
+}
+
+// Split region ids into those with a real price and those without.
+export function pricedRegions(regionIds, instanceType, priceTable) {
+  const priced = [];
+  const unpriced = [];
+  for (const r of regionIds) {
+    (hasRealPrice(instanceType, r, priceTable) ? priced : unpriced).push(r);
+  }
+  return { priced, unpriced };
+}
+
 export function costOfRun(regionId, durationHours, computeUnits = 1, instanceType = "t3.medium", priceTable) {
   const region = REGIONS[regionId];
   if (!region) throw new Error(`Unknown region: ${regionId}`);
@@ -152,8 +173,21 @@ export function candidateWindows(workload, { now = new Date(), overrides = {}, p
   for (const r of allowed) {
     if (!REGIONS[r]) throw new Error(`Unknown region: ${r}`);
   }
-  const live = allowed.filter((r) => liveRegionIds(overrides).includes(r));
-  if (live.length === 0) return [];
+  let live = allowed.filter((r) => liveRegionIds(overrides).includes(r));
+  // A live region with no real AWS price for this instance type is skipped,
+  // not fatal: the schedule still works across the regions that do have
+  // real prices. The skipped regions are reported on the returned array.
+  const { priced: livePriced, unpriced } = pricedRegions(live, instanceType, priceTable);
+  if (livePriced.length === 0) {
+    // Nothing live was priced. Report the skipped regions only when there
+    // were live regions to skip; with no live data at all the result is a
+    // plain empty list (the no-live-data case, not a price case).
+    if (unpriced.length === 0) return [];
+    const none = [];
+    none.unavailableRegions = unpriced.map((r) => ({ region: r, reason: "no-real-price" }));
+    return none;
+  }
+  live = livePriced;
   const start = new Date(now);
   start.setUTCMinutes(0, 0, 0);
   if (start < now) start.setUTCHours(start.getUTCHours() + 1);
@@ -171,7 +205,15 @@ export function candidateWindows(workload, { now = new Date(), overrides = {}, p
       });
     }
   }
-  if (candidates.length === 0) return [];
+  if (candidates.length === 0) {
+    if (unpriced.length > 0) {
+      candidates.unavailableRegions = unpriced.map((r) => ({ region: r, reason: "no-real-price" }));
+    }
+    return candidates;
+  }
+  if (unpriced.length > 0) {
+    candidates.unavailableRegions = unpriced.map((r) => ({ region: r, reason: "no-real-price" }));
+  }
   const costs = candidates.map((c) => c.cost);
   const co2s = candidates.map((c) => c.co2G);
   const minCost = Math.min(...costs);
@@ -194,10 +236,15 @@ export function candidateWindows(workload, { now = new Date(), overrides = {}, p
   return candidates;
 }
 
-// Pick the best window (or null when none exists).
+// Pick the best window (or null when none exists). The skipped-region list
+// from the candidate step is carried on the returned window so callers can
+// report exactly which regions were unavailable for this workload.
 export function pickBestWindow(workload, opts) {
   const cands = candidateWindows(workload, opts);
-  return cands.length ? cands[0] : null;
+  if (!cands.length) return null;
+  const best = cands[0];
+  best.unavailableRegions = cands.unavailableRegions || [];
+  return best;
 }
 
 // Validate a workload before scheduling. Throws Error with a clear message.
@@ -240,16 +287,30 @@ export function scheduleWorkload(workload, { now = new Date(), overrides = {}, d
     );
   }
   // Baseline region for the before/after comparison: the default region when
-  // it has live data, otherwise the region the job is scheduled in.
-  const baselineRegion = live.includes(defaultRegion) ? defaultRegion : null;
+  // it has live data AND a real price for this instance type, otherwise the
+  // region the job is scheduled in (which always has a real price).
+  const baselineRegion =
+    live.includes(defaultRegion) && hasRealPrice(instanceType, defaultRegion, priceTable)
+      ? defaultRegion
+      : null;
+  // Regions with live data but no real price for this instance type are
+  // skipped everywhere below and reported, never fatal.
+  const { priced: livePriced, unpriced: unpricedRegions } = pricedRegions(live, instanceType, priceTable);
+  const unavailableRegions = unpricedRegions.map((r) => ({ region: r, reason: "no-real-price" }));
+  if (livePriced.length === 0) {
+    throw new Error(
+      `No real AWS price is available for ${instanceType} in any region with live carbon data right now — the price table is incomplete for this instance type. Scheduling is paused, never guessed.`
+    );
+  }
 
   if (workload.class === "urgent") {
-    // Run immediately in the live region with the lowest current carbon intensity.
-    let bestRegion = live[0];
+    // Run immediately in the priced live region with the lowest current
+    // carbon intensity. Unpriced live regions are skipped, not fatal.
+    let bestRegion = livePriced[0];
     let bestIntensity = Infinity;
     const costsNow = {};
     const co2NowByRegion = {};
-    for (const r of live) {
+    for (const r of livePriced) {
       const i = intensityAt(r, now, overrides);
       if (i < bestIntensity) {
         bestIntensity = i;
@@ -285,6 +346,7 @@ export function scheduleWorkload(workload, { now = new Date(), overrides = {}, d
       co2ScheduledG: co2,
       moneySaved: round2(Math.max(0, costNow - cost)),
       co2AvoidedG: round2(Math.max(0, co2Now - co2)),
+      unavailableRegions,
     };
   }
 
@@ -298,7 +360,7 @@ export function scheduleWorkload(workload, { now = new Date(), overrides = {}, d
   const best = pickBestWindow(workload, { now, overrides, priceTable });
   if (!best) {
     throw new Error(
-      "No feasible scheduling window before the deadline: the regions you allow have no live carbon data right now. Widen the region preference or try again when live grid data is back."
+      "No feasible scheduling window before the deadline: the regions you allow have no live carbon data right now, or no real AWS price for this instance type. Widen the region preference or try again when live grid data is back."
     );
   }
   const base = baselineRegion || best.region;
@@ -319,5 +381,6 @@ export function scheduleWorkload(workload, { now = new Date(), overrides = {}, d
     co2ScheduledG: best.co2G,
     moneySaved: round2(Math.max(0, costNow - best.cost)),
     co2AvoidedG: round2(Math.max(0, co2Now - best.co2G)),
+    unavailableRegions: best.unavailableRegions || unavailableRegions,
   };
 }

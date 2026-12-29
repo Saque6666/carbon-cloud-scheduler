@@ -5,7 +5,10 @@
 // Live carbon data is stubbed at the fetch layer with a canned UK Carbon
 // Intensity API response (current reading 200 + a 48h forecast curve with a
 // midday dip), so tests are deterministic and offline-safe. The stub stands
-// in for the real API; the production code path is identical.
+// in for the real API; the production code path is identical. The France
+// (RTE eCO2mix) feed is stubbed as DOWN, so only London is live in these
+// tests — otherwise the stub would hit the real network and Paris (16 g)
+// would change every expectation below.
 
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -42,6 +45,10 @@ globalThis.fetch = async (url, opts) => {
     const m = u.match(/\/intensity\/([^/]+)\/fw48h/);
     if (m) return stubResponse({ data: ukSlots(decodeURIComponent(m[1])) });
     return stubResponse({ data: [] });
+  }
+  // France feed stubbed as down: only London is live in these tests.
+  if (u.includes("opendata.reseaux-energies.fr")) {
+    return { ok: false, status: 503, json: async () => ({}) };
   }
   return realFetch(url, opts);
 };
