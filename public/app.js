@@ -1,5 +1,8 @@
 // CarbonShift client JS — page wiring for all server-rendered pages.
 // Plain fetch against the JSON APIs; no external libraries.
+// Every fetch handles the API being unavailable: the page shows the honest
+// error (never fake data), and every page works with zero workloads /
+// zero billing data via empty states that say what to connect next.
 
 const page = document.body.dataset.page || "";
 
@@ -12,11 +15,16 @@ function toast(msg) {
 }
 
 async function api(path, { method = "GET", body } = {}) {
-  const res = await fetch(path, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new Error("CarbonShift API is unavailable — check your connection and try again. No data was loaded.");
+  }
   let data = {};
   try { data = await res.json(); } catch { /* non-JSON */ }
   if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
@@ -33,6 +41,10 @@ function fmtDate(iso) {
   return new Date(iso).toLocaleString(undefined, { timeZone: tz, dateStyle: "medium", timeStyle: "short" });
 }
 
+function fmtMoney(n) {
+  return "$" + Number(n || 0).toFixed(2);
+}
+
 function regionLabel(id) {
   return {
     "ap-south-1": "ap-south-1 · Mumbai", "eu-west-1": "eu-west-1 · Ireland",
@@ -42,6 +54,10 @@ function regionLabel(id) {
     "ap-northeast-1": "ap-northeast-1 · Tokyo", "ap-southeast-2": "ap-southeast-2 · Sydney",
     "eu-west-3": "eu-west-3 · Paris",
   }[id] || id;
+}
+
+function apiErrorHTML(e, what = "data") {
+  return `<div class="empty-state"><p><strong>Could not load ${esc(what)}.</strong></p><p>${esc(e.message)}</p><p class="muted small">Nothing here is estimated — connect the source named on this page and reload.</p></div>`;
 }
 
 // --- Timezone helpers (mirrored from src/timezone.mjs — keep in sync) ------
@@ -96,24 +112,56 @@ function wallTimeInputValue(date, timeZone) {
   return `${p.y}-${pad(p.mo)}-${pad(p.d)}T${pad(p.h)}:${pad(p.mi)}`;
 }
 
+// --- Shared bits ------------------------------------------------------------
 function sourceNoteHTML(carbon) {
   if (!carbon) return "";
   const live = Object.entries(carbon.values || {}).filter(([, v]) => v.source !== "unavailable");
   const unavailable = Object.entries(carbon.values || {}).filter(([, v]) => v.source === "unavailable").map(([r]) => regionLabel(r));
   if (carbon.liveAvailable && live.length) {
-    const liveTxt = live.map(([r, v]) => `${regionLabel(r)} — ${v.intensity} gCO₂/kWh (${v.source === "live-uk" ? "live UK grid" : "live Electricity Maps"})`).join(" · ");
+    const liveTxt = live.map(([r, v]) => `${regionLabel(r)} — ${v.intensity} gCO₂/kWh (${v.source === "live-uk" ? "live UK grid" : v.source === "live-fr" ? "live RTE éCO2mix" : "live Electricity Maps"})`).join(" · ");
     const unTxt = unavailable.length ? ` Regions without live data are not scheduled: ${unavailable.join(", ")}.` : "";
     return `Live grid data: ${liveTxt}.${unTxt} Prices are real AWS on-demand prices.`;
   }
   return "Live grid data unavailable — scheduling is paused. CarbonShift never schedules on invented numbers. Prices are real AWS on-demand prices.";
 }
 
+// Data-freshness line, rendered from the API response. Billing freshness
+// comes from GET /api/billing/summary; grid freshness from the dashboard
+// carbon payload. Honest "not connected" states when there is no data.
+function renderFreshness(el, { billing, carbon } = {}) {
+  if (!el) return;
+  let billingTxt = "Billing: not connected — connect AWS billing (CUR/FOCUS) in Settings to see spend.";
+  if (billing && billing.freshness && billing.freshness.lastImportAt) {
+    billingTxt = `Billing: ${billing.freshness.lastSource || "CUR"} upload ${fmtDate(billing.freshness.lastImportAt)}${billing.freshness.linesCount ? ` · ${billing.freshness.linesCount} lines` : ""}`;
+  } else if (billing) {
+    billingTxt = "Billing: connected, no import recorded yet.";
+  }
+  let gridTxt = "Grid: not connected";
+  if (carbon) {
+    if (carbon.liveAvailable) gridTxt = "Grid: live, refreshed every 5 min";
+    else gridTxt = `Grid: live data unavailable${carbon.liveErrors && carbon.liveErrors.length ? ` — ${carbon.liveErrors.join("; ")}` : ""}`;
+  }
+  el.innerHTML = `${esc(billingTxt)} · ${esc(gridTxt)}`;
+}
+
+async function loadFreshness(el) {
+  // Best effort: billing summary may 404 (not connected yet) — that is a
+  // legitimate state, not an error to toast about.
+  let billing = null;
+  let carbon = null;
+  try { billing = await api(`/api/billing/summary?period=${new Date().toISOString().slice(0, 7)}`); } catch { billing = null; }
+  try { const d = await api("/api/dashboard"); carbon = d.carbon; } catch { carbon = null; }
+  renderFreshness(el, { billing, carbon });
+}
+
+const GREEN_SCORE_NOTE = "Green Score = 50% cost improvement + 50% carbon improvement vs running now. Secondary composite — headlines are $ saved, kgCO2e saved and deadline compliance.";
+
 function workloadCard(w, { showSchedule = true } = {}) {
   const win = w.scheduledWindow;
   const savings = (w.status === "scheduled" || w.status === "completed") && w.moneySaved !== null
-    ? `<p><strong>Saved vs running now:</strong> $${Number(w.moneySaved).toFixed(2)} · ${Number(w.co2AvoidedG).toFixed(1)} g CO₂ avoided · <span class="score-pill">Green Score ${w.greenScore}</span></p>
-       <p class="muted small">Green Score ${w.greenScore} = cost ${w.costScore ?? "—"}/100 · carbon ${w.carbonScore ?? "—"}/100. The cost score is the % of the run-now cost saved, the carbon score the % of the run-now CO₂ avoided — their 50/50 average is the Green Score. 0 means scheduling gains nothing over running now. Before/after is compared with running now in your default region.</p>
-       <p class="muted small">Before: $${Number(w.costNow).toFixed(2)} · ${Number(w.co2NowG).toFixed(1)} g CO₂ &nbsp;→&nbsp; After: $${Number(w.costScheduled).toFixed(2)} · ${Number(w.co2ScheduledG).toFixed(1)} g CO₂</p>`
+    ? `<p><strong>Saved vs running now:</strong> ${fmtMoney(w.moneySaved)} · ${Number(w.co2AvoidedG).toFixed(1)} g CO₂ avoided</p>
+       <p class="muted small">${GREEN_SCORE_NOTE} This job's Green Score ${w.greenScore} (cost ${w.costScore ?? "—"}/100 · carbon ${w.carbonScore ?? "—"}/100).</p>
+       <p class="muted small">Before: ${fmtMoney(w.costNow)} · ${Number(w.co2NowG).toFixed(1)} g CO₂ &nbsp;→&nbsp; After: ${fmtMoney(w.costScheduled)} · ${Number(w.co2ScheduledG).toFixed(1)} g CO₂</p>`
     : "";
   return `<article class="workload-row">
     <h3>${esc(w.name)} ${w.example ? '<span class="tag-sample">Example</span>' : ""} <span class="status status-${w.status}">${w.status}</span></h3>
@@ -133,7 +181,7 @@ function bindWorkloadActions(container) {
     b.disabled = true;
     try {
       const { result } = await api(`/api/workloads/${b.dataset.schedule}/schedule`, { method: "POST" });
-      toast(`Scheduled in ${regionLabel(result.region)} · Green Score ${result.greenScore} · saved $${result.moneySaved.toFixed(2)}`);
+      toast(`Scheduled in ${regionLabel(result.region)} · Green Score ${result.greenScore} · saved ${fmtMoney(result.moneySaved)}`);
       location.reload();
     } catch (e) { toast(e.message); b.disabled = false; }
   }));
@@ -151,6 +199,7 @@ function bindWorkloadActions(container) {
 // Simple SVG bar chart (no external chart library).
 function barChart(el, data, { valueKey, label, color = "#C9A227", unit = "" }) {
   if (!el) return;
+  if (!data || data.length === 0) { el.innerHTML = `<p class="muted">No data yet — schedule a workload to see its trend here.</p>`; return; }
   const max = Math.max(0.01, ...data.map((d) => d[valueKey]));
   const W = 520, H = 180, pad = 28, bw = (W - pad * 2) / data.length;
   let bars = "";
@@ -158,19 +207,20 @@ function barChart(el, data, { valueKey, label, color = "#C9A227", unit = "" }) {
     const h = Math.max(0, (d[valueKey] / max) * (H - pad * 2));
     const x = pad + i * bw + 3;
     const y = H - pad - h;
-    bars += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${(bw - 6).toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${color}"><title>${d.date}: ${d[valueKey]}${unit}</title></rect>`;
-    if (i % 3 === 0) bars += `<text x="${(x + bw / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="#6b6b66">${d.date.slice(5)}</text>`;
+    bars += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${(bw - 6).toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="${color}"><title>${d.date}: ${d[valueKey]}${unit}</title></rect>`;
+    if (i % 3 === 0) bars += `<text x="${(x + bw / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="#5f5e58">${d.date.slice(5)}</text>`;
   });
-  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${label}"><line x1="${pad}" y1="${H - pad}" x2="${W - pad}" y2="${H - pad}" stroke="#0A0A0A" stroke-width="1"/>${bars}</svg>
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${label}"><line x1="${pad}" y1="${H - pad}" x2="${W - pad}" y2="${H - pad}" stroke="#1A1A1A" stroke-width="1"/>${bars}</svg>
   <p class="muted small">${label} · last 14 days · max ${max}${unit}</p>`;
 }
 
-async function initDashboard() {
+// --- Overview (was Dashboard) ----------------------------------------------
+async function initOverview() {
   try {
     await loadUserTimezone();
     const d = await api("/api/dashboard");
-    document.getElementById("stat-money").textContent = `$${d.totals.moneySaved.toFixed(2)}`;
-    document.getElementById("stat-co2").textContent = `${d.totals.co2AvoidedG.toFixed(0)} g`;
+    document.getElementById("stat-money").textContent = fmtMoney(d.totals.moneySaved);
+    document.getElementById("stat-co2").textContent = `${Number(d.totals.co2AvoidedG).toFixed(0)} g`;
     document.getElementById("stat-scheduled").textContent = String(d.totals.scheduledCount);
     document.getElementById("stat-score").textContent = d.totals.avgGreenScore === null ? "—" : String(d.totals.avgGreenScore);
     const note = document.getElementById("carbon-source-note");
@@ -190,32 +240,164 @@ async function initDashboard() {
         ? `${d.org.companyName}${d.org.department ? " · " + d.org.department : ""} workspace`
         : "";
     }
+    // KPI fact boxes, computed client-side from daily[] + budgets (per the
+    // API contract). No prior-month data exists in the API, so the
+    // vs-last-month box honestly says so instead of inventing a number.
+    const now = new Date();
+    const monthPrefix = now.toISOString().slice(0, 7);
+    const mtdCost = (d.daily || []).filter((x) => x.date.startsWith(monthPrefix)).reduce((s, x) => s + (x.cost || 0), 0);
+    const daysInMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)).getUTCDate();
+    const dayOfMonth = now.getUTCDate();
+    const forecast = dayOfMonth > 0 ? (mtdCost / dayOfMonth) * daysInMonth : 0;
+    const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    set("kpi-mtd", fmtMoney(mtdCost) + " MTD");
+    set("kpi-forecast", fmtMoney(forecast));
+    const budget = d.budgets?.moneyBudgetUsd || 0;
+    const used = d.budgets?.usage?.moneyUsed ?? 0;
+    set("kpi-vs-budget", budget > 0 ? `${((used / budget) * 100).toFixed(1)}% of ${fmtMoney(budget)}` : "No budget set");
+    set("kpi-vs-budget-sub", budget > 0 ? `Money budget used MTD · ${fmtMoney(used)} of ${fmtMoney(budget)}` : "Set a money budget in Budgets & Alerts to compare against.");
+    set("kpi-vs-last-month", "No prior-month data");
     barChart(document.getElementById("chart-cost"), d.daily, { valueKey: "cost", label: "Scheduled cost per day", unit: " USD" });
     barChart(document.getElementById("chart-co2"), d.daily, { valueKey: "co2Avoided", label: "CO₂ avoided per day", unit: " g" });
     const box = document.getElementById("dashboard-workloads");
+    if (!box) return;
     if (d.workloads.length === 0) {
-      box.innerHTML = `<div class="empty-state"><p>No workloads yet. Add your first one and CarbonShift will find its greenest window.</p></div>`;
+      box.innerHTML = `<div class="empty-state"><p>No workloads yet. Add your first one in Explorer and CarbonShift will find its greenest window.</p></div>`;
     } else {
       box.innerHTML = `<div class="table-wrap"><table class="table"><thead><tr><th>Workload</th><th>Status</th><th class="num">Money saved</th><th class="num">CO₂ avoided</th><th class="num">Green Score</th><th class="num">Cost / Carbon</th></tr></thead><tbody>
-      ${d.workloads.map((w) => `<tr><td><a href="/workloads/${w.id}">${esc(w.name)}</a>${w.example ? ' <span class="tag-sample">Example</span>' : ""}</td><td>${w.status}</td><td class="num">${w.moneySaved === null ? "—" : "$" + Number(w.moneySaved).toFixed(2)}</td><td class="num">${w.co2AvoidedG === null ? "—" : Number(w.co2AvoidedG).toFixed(0) + " g"}</td><td class="num">${w.greenScore === null ? "—" : w.greenScore}</td><td class="num">${w.costScore === null ? "—" : w.costScore + " / " + w.carbonScore}</td></tr>`).join("")}
-      </tbody></table></div><p class="muted small">Savings are compared with running now in your default region. Green Score = 50% cost score + 50% carbon score — the cost score is the % of the run-now cost saved, the carbon score the % of the run-now CO₂ avoided.</p>`;
+      ${d.workloads.map((w) => `<tr><td><a href="/workloads/${w.id}">${esc(w.name)}</a>${w.example ? ' <span class="tag-sample">Example</span>' : ""}</td><td>${w.status}</td><td class="num">${w.moneySaved === null ? "—" : fmtMoney(w.moneySaved)}</td><td class="num">${w.co2AvoidedG === null ? "—" : Number(w.co2AvoidedG).toFixed(0) + " g"}</td><td class="num">${w.greenScore === null ? "—" : w.greenScore}</td><td class="num">${w.costScore === null ? "—" : w.costScore + " / " + w.carbonScore}</td></tr>`).join("")}
+      </tbody></table></div><p class="muted small">Savings are compared with running now in your default region. ${GREEN_SCORE_NOTE}</p>`;
     }
+    loadFreshness(document.querySelector("[data-freshness]"));
   } catch (e) { toast(e.message); }
 }
 
-async function initWorkloads() {
+// --- Explorer (was Workloads) ----------------------------------------------
+function explorerFiltersFromUrl() {
+  const q = new URLSearchParams(location.search);
+  return {
+    period: q.get("period") || new Date().toISOString().slice(0, 7),
+    team: q.get("team") || "",
+    region: q.get("region") || "",
+    service: q.get("service") || "",
+    limit: Number(q.get("limit") || 25),
+    offset: Number(q.get("offset") || 0),
+  };
+}
+function explorerFiltersToUrl(f) {
+  const q = new URLSearchParams();
+  if (f.period) q.set("period", f.period);
+  if (f.team) q.set("team", f.team);
+  if (f.region) q.set("region", f.region);
+  if (f.service) q.set("service", f.service);
+  if (f.limit && f.limit !== 25) q.set("limit", String(f.limit));
+  if (f.offset) q.set("offset", String(f.offset));
+  history.replaceState(null, "", `${location.pathname}?${q.toString()}`);
+}
+
+async function initExplorer() {
+  const f = explorerFiltersFromUrl();
+  const periodEl = document.getElementById("filter-period");
+  const teamEl = document.getElementById("filter-team");
+  const regionEl = document.getElementById("filter-region");
+  const serviceEl = document.getElementById("filter-service");
+  if (periodEl) periodEl.value = f.period;
+  if (regionEl) regionEl.value = f.region;
+
+  // Billing summary + breakdown (GET /api/billing/summary).
+  const summaryBox = document.getElementById("billing-summary");
+  const breakdownBox = document.getElementById("billing-breakdown");
+  let billing = null;
+  try {
+    billing = await api(`/api/billing/summary?period=${encodeURIComponent(f.period)}`);
+    const t = billing.totals || {};
+    const fresh = billing.freshness || {};
+    summaryBox.innerHTML = `<div class="kpi-grid">
+      <div class="kpi-box"><span class="kpi-label">Billed, ${esc(billing.period || f.period)}</span><span class="kpi-value">${fmtMoney(t.billed)} </span><span class="kpi-sub">Billed cost for the period</span></div>
+      <div class="kpi-box"><span class="kpi-label">Effective cost</span><span class="kpi-value">${fmtMoney(t.effective)}</span><span class="kpi-sub">After discounts / credits</span></div>
+      <div class="kpi-box"><span class="kpi-label">List cost</span><span class="kpi-value">${fmtMoney(t.list)}</span><span class="kpi-sub">On-demand list price</span></div>
+      <div class="kpi-box"><span class="kpi-label">Coverage</span><span class="kpi-value">${billing.coveragePct === undefined ? "—" : Number(billing.coveragePct).toFixed(1) + "%"}</span><span class="kpi-sub">Unallocated: ${billing.unallocated ? fmtMoney(billing.unallocated.cost) + " (" + Number(billing.unallocated.pct).toFixed(1) + "%)" : "—"}</span></div>
+    </div>
+    <p class="muted small">Invoice: ${billing.invoice ? `${fmtMoney(billing.invoice.total)} · diff ${fmtMoney(billing.invoice.diffUsd)} · ${billing.invoice.reconciled ? "reconciled" : "not reconciled"}` : "no invoice reconciliation available"} · ${fresh.lastImportAt ? `Last import ${fmtDate(fresh.lastImportAt)} (${esc(fresh.lastSource || "")} · ${fresh.linesCount || 0} lines)` : "No import recorded yet."}</p>`;
+    const breakdownTable = (title, rows, key) => {
+      if (!rows || rows.length === 0) return `<h3>${title}</h3><p class="muted">No ${title.toLowerCase()} data for this period.</p>`;
+      return `<h3>${title}</h3><div class="table-wrap"><table class="table"><thead><tr><th>${key}</th><th class="num">Cost</th><th class="num">Share</th></tr></thead><tbody>
+      ${rows.map((r) => `<tr><td>${esc(r.name || r.team || r.region || r.service || r.tag || "")}</td><td class="num">${fmtMoney(r.cost)}</td><td class="num">${r.pct === undefined ? "—" : Number(r.pct).toFixed(1) + "%"}</td></tr>`).join("")}</tbody></table></div>`;
+    };
+    breakdownBox.innerHTML = breakdownTable("By service", billing.byService, "Service")
+      + breakdownTable("By region", billing.byRegion, "Region")
+      + breakdownTable("By team", billing.byTeam, "Team")
+      + breakdownTable("By project", billing.byProject, "Project");
+    // Populate team/service filter options from the summary.
+    for (const [el, rows] of [[teamEl, billing.byTeam], [serviceEl, billing.byService]]) {
+      if (el && rows) {
+        for (const r of rows) {
+          const v = r.name || r.team || r.service;
+          if (v && ![...el.options].some((o) => o.value === v)) {
+            const o = document.createElement("option");
+            o.value = v; o.textContent = v; el.appendChild(o);
+          }
+        }
+      }
+    }
+    if (teamEl) teamEl.value = f.team;
+    if (serviceEl) serviceEl.value = f.service;
+  } catch (e) {
+    summaryBox.innerHTML = `<div class="empty-state"><p><strong>Billing is not connected.</strong></p><p>${esc(e.message)}</p><p class="muted small">Connect AWS billing (CUR/FOCUS) in Settings — read-only, 5-minute setup — and billing lines will appear here. Workloads below still work on live grid data and real AWS prices.</p></div>`;
+    breakdownBox.innerHTML = `<p class="muted">No billing breakdown — billing is not connected.</p>`;
+  }
+  renderFreshness(document.querySelector("[data-freshness]"), { billing });
+
+  // Billing lines (GET /api/billing/lines) with URL-persisted filters.
+  const linesBox = document.getElementById("billing-lines");
+  async function loadLines() {
+    const q = new URLSearchParams({ period: f.period, limit: String(f.limit), offset: String(f.offset) });
+    if (f.team) q.set("team", f.team);
+    if (f.region) q.set("region", f.region);
+    if (f.service) q.set("service", f.service);
+    try {
+      const d = await api(`/api/billing/lines?${q.toString()}`);
+      const lines = d.lines || [];
+      if (lines.length === 0) {
+        linesBox.innerHTML = `<div class="empty-state"><p>No billing lines match these filters for ${esc(f.period)}.</p><p class="muted small">Try widening the filters, or connect billing in Settings if nothing has been imported yet.</p></div>`;
+        return;
+      }
+      linesBox.innerHTML = `<div class="table-wrap"><table class="table"><thead><tr><th>Date</th><th>Service</th><th>Region</th><th>Team</th><th class="num">Cost</th><th class="num">CO₂</th></tr></thead><tbody>
+      ${lines.map((l) => `<tr><td>${esc(l.date || l.period || "")}</td><td>${esc(l.service || "")}</td><td>${esc(l.region || "")}</td><td>${esc(l.team || "")}</td><td class="num">${fmtMoney(l.cost)}</td><td class="num">${l.co2G === undefined ? "—" : Number(l.co2G).toFixed(0) + " g"}</td></tr>`).join("")}</tbody></table></div>
+      <p class="muted small">Showing ${lines.length} of ${d.total ?? lines.length} lines · offset ${d.offset ?? f.offset} · limit ${d.limit ?? f.limit}</p>`;
+    } catch (e) {
+      linesBox.innerHTML = apiErrorHTML(e, "billing lines");
+    }
+  }
+  await loadLines();
+  document.getElementById("lines-prev")?.addEventListener("click", async () => {
+    f.offset = Math.max(0, f.offset - f.limit); explorerFiltersToUrl(f); await loadLines();
+  });
+  document.getElementById("lines-next")?.addEventListener("click", async () => {
+    f.offset += f.limit; explorerFiltersToUrl(f); await loadLines();
+  });
+  document.getElementById("explorer-filters")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    f.period = periodEl.value || f.period;
+    f.team = teamEl.value; f.region = regionEl.value; f.service = serviceEl.value; f.offset = 0;
+    explorerFiltersToUrl(f); await loadLines();
+    toast("Filters applied — saved in the URL.");
+  });
+  document.getElementById("filters-clear")?.addEventListener("click", async () => {
+    f.team = ""; f.region = ""; f.service = ""; f.offset = 0;
+    teamEl.value = ""; regionEl.value = ""; serviceEl.value = "";
+    explorerFiltersToUrl(f); await loadLines();
+  });
+
+  // Workloads (existing APIs, unchanged).
   const list = document.getElementById("workload-list");
   const cls = document.getElementById("wl-class");
   const deadlineField = document.getElementById("deadline-field");
-  const toggleDeadline = () => { deadlineField.style.display = cls.value === "urgent" ? "none" : ""; };
-  cls.addEventListener("change", toggleDeadline);
-  toggleDeadline();
-  // Default deadline: tomorrow, same time — shown as wall time in the user's timezone.
+  const toggleDeadline = () => { if (deadlineField) deadlineField.style.display = cls.value === "urgent" ? "none" : ""; };
+  if (cls) { cls.addEventListener("change", toggleDeadline); toggleDeadline(); }
   const tz = await loadUserTimezone();
   const dl = document.getElementById("wl-deadline");
-  if (dl && !dl.value) {
-    dl.value = wallTimeInputValue(new Date(Date.now() + 24 * 3600_000), tz);
-  }
+  if (dl && !dl.value) dl.value = wallTimeInputValue(new Date(Date.now() + 24 * 3600_000), tz);
   const form = document.getElementById("workload-form");
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -226,7 +408,6 @@ async function initWorkloads() {
     body.durationHours = Number(body.durationHours);
     body.computeUnits = Number(body.computeUnits);
     if (body.class === "urgent") delete body.deadline;
-    // The datetime-local value is wall time in the user's timezone.
     else if (body.deadline) body.deadline = parseWallTimeInZone(body.deadline, await loadUserTimezone()).toISOString();
     try {
       const { workload } = await api("/api/workloads", { method: "POST", body });
@@ -237,13 +418,14 @@ async function initWorkloads() {
   try {
     const { workloads } = await api("/api/workloads");
     if (workloads.length === 0) {
-      list.innerHTML = `<div class="empty-state"><svg class="empty-art" viewBox="0 0 200 120" role="img" aria-label="No workloads yet"><rect x="10" y="10" width="180" height="100" rx="12" fill="#111" stroke="#C9A227"/><circle cx="100" cy="52" r="26" fill="none" stroke="#D4AF37" stroke-width="2"/><path d="M100 36v16l11 7" fill="none" stroke="#D4AF37" stroke-width="2.5" stroke-linecap="round"/><text x="100" y="100" text-anchor="middle" fill="#FAF9F6" font-size="12">Nothing scheduled yet</text></svg><p>Use the form above to add your first workload.</p></div>`;
+      list.innerHTML = `<div class="empty-state">${EMPTY_ART_SVG}<p>Use the form above to add your first workload.</p></div>`;
     } else {
       list.innerHTML = workloads.map((w) => workloadCard(w)).join("");
       bindWorkloadActions(list);
     }
   } catch (e) { list.innerHTML = `<p class="form-error">${esc(e.message)}</p>`; }
 }
+const EMPTY_ART_SVG = `<svg class="empty-art" viewBox="0 0 200 120" role="img" aria-label="No workloads yet"><rect x="10" y="10" width="180" height="100" rx="4" fill="#FFFFFF" stroke="#C9A227"/><circle cx="100" cy="52" r="26" fill="none" stroke="#C9A227" stroke-width="2"/><path d="M100 36v16l11 7" fill="none" stroke="#C9A227" stroke-width="2.5" stroke-linecap="round"/><text x="100" y="100" text-anchor="middle" fill="#1A1A1A" font-size="12">Nothing scheduled yet</text></svg>`;
 
 async function initWorkloadDetail() {
   await loadUserTimezone();
@@ -268,7 +450,7 @@ async function initWorkloadDetail() {
     const chosen = windows[0];
     const tradeoffCard = (label, w, cls) => `<div class="tradeoff ${cls || ""}"><h4>${label}</h4>
       <p><strong>${regionLabel(w.region)}</strong> · ${fmtDate(w.startISO)}</p>
-      <p>Cost $${w.cost.toFixed(2)} · ${w.co2G.toFixed(0)} g CO₂</p>
+      <p>Cost ${fmtMoney(w.cost)} · ${w.co2G.toFixed(0)} g CO₂</p>
       <p class="muted small">Green Score ${w.greenScore} (cost ${w.costScore} · carbon ${w.carbonScore})</p></div>`;
     winBox.innerHTML = `<div class="explain"><h3>The trade-off, side by side</h3>
       <p class="muted">The engine picks the best Green Score — but the cheapest window and the greenest window are not always the same. Here are all three, with their real cost and CO₂, so the choice is yours to check.</p>
@@ -276,64 +458,162 @@ async function initWorkloadDetail() {
       <p class="muted small">Showing the top ${windows.length} of ${totalWindows} candidate windows, best first. Each Green Score is shown with its two components — cost score (% of the run-now cost saved) and carbon score (% of the run-now CO₂ avoided), 50% each — so you can see whether a window wins on price, on carbon, or on both. ${liveAvailable ? "Live grid data is in use where available." : "Live data unavailable — no windows can be shown until a live feed returns."}</p>` +
       windows.map((w, i) => `<article class="workload-row ${i === 0 ? "window-best" : ""}">
         <h3>${i === 0 ? "Best window · " : ""}${regionLabel(w.region)} <span class="score-pill">Green Score ${w.greenScore}</span></h3>
-        <p class="workload-meta">${fmtDate(w.startISO)} → ${fmtDate(w.endISO)} · cost $${w.cost.toFixed(2)} · ${w.co2G.toFixed(1)} g CO₂</p>
+        <p class="workload-meta">${fmtDate(w.startISO)} → ${fmtDate(w.endISO)} · cost ${fmtMoney(w.cost)} · ${w.co2G.toFixed(1)} g CO₂</p>
         <p class="muted small">Cost score ${w.costScore}/100 · Carbon score ${w.carbonScore}/100 — the % of the run-now cost saved and the % of the run-now CO₂ avoided, versus running now in your default region.</p>
       </article>`).join("");
+    loadFreshness(document.querySelector("[data-freshness]"));
   } catch (e) {
     box.innerHTML = `<p class="form-error">${esc(e.message)}</p>`;
     winBox.innerHTML = "";
   }
 }
 
-async function initSchedule() {
-  await loadUserTimezone();
-  const box = document.getElementById("schedule-list");
+// --- Allocation ---------------------------------------------------------------
+async function initAllocation() {
+  const renderRows = (rows, key) => {
+    if (!rows || rows.length === 0) return `<p class="muted">No data — nothing attributed yet.</p>`;
+    return `<div class="table-wrap"><table class="table"><thead><tr><th>${key}</th><th class="num">Cost</th><th class="num">CO₂</th><th class="num">Share</th></tr></thead><tbody>
+    ${rows.map((r) => `<tr><td>${esc(r.name || r.team || r.project || r.tag || "")}</td><td class="num">${fmtMoney(r.cost)}</td><td class="num">${r.co2Kg === undefined ? "—" : Number(r.co2Kg).toFixed(2) + " kg"}</td><td class="num">${r.pct === undefined ? "—" : Number(r.pct).toFixed(1) + "%"}</td></tr>`).join("")}</tbody></table></div>`;
+  };
   try {
-    const [{ workloads }, dash] = await Promise.all([api("/api/workloads"), api("/api/dashboard")]);
-    const note = document.getElementById("carbon-source-note");
-    if (note) note.textContent = sourceNoteHTML(dash.carbon);
-    const deferrable = workloads.filter((w) => w.class === "deferrable");
-    if (deferrable.length === 0) {
-      box.innerHTML = `<div class="empty-state"><p>No deferrable workloads in the queue yet. <a href="/workloads">Add one</a> to see its candidate windows here.</p></div>`;
+    const d = await api("/api/allocation");
+    const un = d.unallocated || {};
+    document.getElementById("allocation-summary").innerHTML = `<div class="kpi-grid">
+      <div class="kpi-box"><span class="kpi-label">Coverage</span><span class="kpi-value">${d.coveragePct === undefined ? "—" : Number(d.coveragePct).toFixed(1) + "%"}</span><span class="kpi-sub">Of spend attributed to a team, project or tag</span></div>
+      <div class="kpi-box"><span class="kpi-label">Unallocated</span><span class="kpi-value">${fmtMoney(un.cost)}</span><span class="kpi-sub">${un.pct === undefined ? "" : Number(un.pct).toFixed(1) + "% of spend — tag these resources to raise coverage"}</span></div>
+      <div class="kpi-box"><span class="kpi-label">Teams</span><span class="kpi-value">${(d.byTeam || []).length}</span><span class="kpi-sub">With attributed spend</span></div>
+      <div class="kpi-box"><span class="kpi-label">Projects</span><span class="kpi-value">${(d.byProject || []).length}</span><span class="kpi-sub">With attributed spend</span></div>
+    </div>
+    <p class="muted small">Target: over 90% allocated before chargeback is credible. Untagged spend stays visible here — it is never silently assigned.</p>`;
+    document.getElementById("alloc-teams").innerHTML = renderRows(d.byTeam, "Team");
+    document.getElementById("alloc-projects").innerHTML = renderRows(d.byProject, "Project");
+    document.getElementById("alloc-tags").innerHTML = renderRows(d.byTag, "Tag");
+  } catch (e) {
+    document.getElementById("allocation-summary").innerHTML = apiErrorHTML(e, "allocation");
+    for (const id of ["alloc-teams", "alloc-projects", "alloc-tags"]) {
+      document.getElementById(id).innerHTML = `<p class="muted">Allocation is unavailable — connect AWS billing (CUR/FOCUS) in Settings so spend can be attributed to teams, projects and tags.</p>`;
+    }
+  }
+  loadFreshness(document.querySelector("[data-freshness]"));
+}
+
+// --- Recommendations (M5) -----------------------------------------------------
+function curveSVG(curve) {
+  if (!curve || curve.length === 0) return `<p class="muted small">No forecast curve available for this recommendation.</p>`;
+  const maxI = Math.max(1, ...curve.map((c) => Number(c.intensity) || 0));
+  const W = 320, H = 90, pad = 6;
+  const pts = curve.map((c, i) => {
+    const x = curve.length > 1 ? pad + (i / (curve.length - 1)) * (W - pad * 2) : W / 2;
+    const y = H - pad - ((Number(c.intensity) || 0) / maxI) * (H - pad * 2);
+    return { x, y, chosen: !!c.chosen, hour: c.hourISO };
+  });
+  const line = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+  const chosenPt = pts.find((p) => p.chosen);
+  return `<svg class="rec-curve-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Forecast carbon intensity curve, chosen slot highlighted"><polyline points="${line}" fill="none" stroke="#1A1A1A" stroke-width="1.5"/>${pts.map((p) => `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${p.chosen ? 5 : 2.5}" fill="${p.chosen ? "#C9A227" : "#8A8A8A"}"><title>${esc(p.hour || "")}</title></circle>`).join("")}${chosenPt ? `<line x1="${chosenPt.x.toFixed(1)}" y1="${pad}" x2="${chosenPt.x.toFixed(1)}" y2="${H - pad}" stroke="#C9A227" stroke-width="1.5" stroke-dasharray="3 3"/>` : ""}</svg>`;
+}
+
+function recommendationCardHTML(r) {
+  const w = r.window || {};
+  const history = Array.isArray(r.statusHistory) && r.statusHistory.length
+    ? `<ul class="status-history">${r.statusHistory.map((h) => `<li>${esc(h.at || "")} — ${esc(h.status || "")}${h.note ? ` — ${esc(h.note)}` : ""}</li>`).join("")}</ul>`
+    : `<p class="muted small">No status history yet.</p>`;
+  return `<article class="rec-card" data-workload-id="${esc(r.workloadId || "")}">
+<h3>${esc(r.workloadName || r.workloadId || "Workload")}</h3>
+<p class="workload-meta">${esc(w.region || "")} · ${esc(r.chosenStart || w.startISO || "")}${w.endISO ? ` → ${esc(w.endISO)}` : ""}</p>
+<div class="rec-curve" data-curve>${curveSVG(r.curve)}</div>
+<div class="rec-figures">
+<div class="rec-figure"><span class="rec-figure-label">$ saved</span><span class="rec-figure-value" data-money-saved>${typeof r.moneySaved === "number" ? fmtMoney(r.moneySaved) : "—"}</span></div>
+<div class="rec-figure"><span class="rec-figure-label">kgCO2e saved</span><span class="rec-figure-value" data-co2-saved>${typeof r.co2AvoidedG === "number" ? (r.co2AvoidedG / 1000).toFixed(3) + " kgCO2e" : "—"}</span></div>
+</div>
+<p class="muted small">${esc(r.savingsBasis || "Savings vs running now.")}${r.marginalNote ? ` ${esc(r.marginalNote)}` : ""}</p>
+<p><strong>Deadline:</strong> ${esc(r.deadline || "—")} · <strong>Fallback:</strong> ${esc(r.fallback || "Run now if the forecast fails.")}</p>
+<p class="muted small">Confidence: ${esc(r.confidence || "—")} · Owner: ${esc(r.owner || "—")} · Status: ${esc(r.status || "pending")}</p>
+<div class="row-actions">
+<button class="btn btn-gold btn-sm" data-rec-accept="${esc(r.workloadId || "")}">Accept</button>
+<button class="btn btn-outline btn-sm" data-rec-dismiss="${esc(r.workloadId || "")}">Dismiss</button>
+<button class="btn btn-outline btn-sm" data-rec-snooze="${esc(r.workloadId || "")}">Snooze</button>
+</div>
+<details class="status-history-wrap"><summary>Status history</summary>${history}</details>
+</article>`;
+}
+
+async function initRecommendations() {
+  await loadUserTimezone();
+  const box = document.getElementById("recommendations-list");
+  try {
+    const d = await api("/api/recommendations");
+    const recs = d.recommendations || [];
+    if (recs.length === 0) {
+      box.innerHTML = `<div class="empty-state"><p>No recommendations yet.</p><p class="muted small">Add a deferrable workload in Explorer — CarbonShift will score every window before its deadline and recommend the cheapest, lowest-carbon start time here.</p></div>`;
       return;
     }
-    let html = "";
-    for (const w of deferrable) {
-      const { windows, totalWindows } = await api(`/api/windows?workloadId=${w.id}`);
-      const top = windows.slice(0, 3);
-      html += `<article class="workload-row"><h3>${esc(w.name)} ${w.example ? '<span class="tag-sample">Example</span>' : ""} <span class="status status-${w.status}">${w.status}</span></h3>
-      <p class="workload-meta">${w.durationHours}h · deadline ${fmtDate(w.deadline)} · ${totalWindows} candidate windows</p>
-      ${w.scheduledWindow ? `<p><strong>Currently scheduled:</strong> ${regionLabel(w.scheduledWindow.region)} · ${fmtDate(w.scheduledWindow.startISO)} · <span class="score-pill">Green Score ${w.greenScore}</span></p>` : ""}
-      ${top.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Window</th><th>Region</th><th class="num">Cost</th><th class="num">CO₂</th><th class="num">Cost score</th><th class="num">Carbon score</th><th class="num">Green Score</th></tr></thead><tbody>
-      ${top.map((c) => `<tr><td>${fmtDate(c.startISO)}</td><td>${regionLabel(c.region)}</td><td class="num">$${c.cost.toFixed(2)}</td><td class="num">${c.co2G.toFixed(0)} g</td><td class="num">${c.costScore}</td><td class="num">${c.carbonScore}</td><td class="num">${c.greenScore}</td></tr>`).join("")}</tbody></table></div>
-      <p class="muted small">Cost score = % of the run-now cost saved · Carbon score = % of the run-now CO₂ avoided. Green Score is their 50/50 average — 0 means scheduling gains nothing over running now. Savings are compared with running now in your default region.</p>` : `<p class="form-error">No feasible window before the deadline — the allowed regions have no live carbon data right now, or the deadline leaves no room. CarbonShift never schedules on invented numbers.</p>`}
-      <div class="row-actions"><a class="btn btn-outline btn-sm" href="/workloads/${w.id}">All windows</a>
-      <button class="btn btn-gold btn-sm" data-schedule="${w.id}">${w.status === "scheduled" ? "Re-schedule" : "Schedule best window"}</button></div></article>`;
-    }
-    box.innerHTML = html;
-    bindWorkloadActions(box);
-  } catch (e) { box.innerHTML = `<p class="form-error">${esc(e.message)}</p>`; }
+    box.innerHTML = recs.map(recommendationCardHTML).join("");
+    const reload = () => location.reload();
+    box.querySelectorAll("[data-rec-accept]").forEach((b) => b.addEventListener("click", async () => {
+      b.disabled = true;
+      try { await api(`/api/recommendations/${encodeURIComponent(b.dataset.recAccept)}/accept`, { method: "POST" }); toast("Recommendation accepted"); reload(); }
+      catch (e) { toast(e.message); b.disabled = false; }
+    }));
+    box.querySelectorAll("[data-rec-dismiss]").forEach((b) => b.addEventListener("click", async () => {
+      b.disabled = true;
+      try { await api(`/api/recommendations/${encodeURIComponent(b.dataset.recDismiss)}/dismiss`, { method: "POST" }); toast("Recommendation dismissed"); reload(); }
+      catch (e) { toast(e.message); b.disabled = false; }
+    }));
+    box.querySelectorAll("[data-rec-snooze]").forEach((b) => b.addEventListener("click", async () => {
+      const until = prompt("Snooze until (YYYY-MM-DD)?", new Date(Date.now() + 24 * 3600_000).toISOString().slice(0, 10));
+      if (!until) return;
+      b.disabled = true;
+      try { await api(`/api/recommendations/${encodeURIComponent(b.dataset.recSnooze)}/snooze`, { method: "POST", body: { until } }); toast(`Snoozed until ${until}`); reload(); }
+      catch (e) { toast(e.message); b.disabled = false; }
+    }));
+  } catch (e) {
+    box.innerHTML = apiErrorHTML(e, "recommendations");
+  }
+  loadFreshness(document.querySelector("[data-freshness]"));
 }
 
+// --- Budgets & Alerts ---------------------------------------------------------
 function progressBar(pct) {
   const p = Math.min(100, Math.max(0, pct));
-  return `<div class="progress"><span style="width:${p}%"></span></div>`;
+  const cls = p >= 100 ? "bar-breach" : p >= 80 ? "bar-warn" : "";
+  return `<div class="progress"><span class="${cls}" style="width:${p}%"></span></div>`;
+}
+function pctChip(pct) {
+  if (pct >= 100) return `<span class="chip chip-breach">Breached · ${pct}%</span>`;
+  if (pct >= 90) return `<span class="chip chip-warn">90% threshold · ${pct}%</span>`;
+  if (pct >= 75) return `<span class="chip chip-warn">75% threshold · ${pct}%</span>`;
+  if (pct >= 50) return `<span class="chip">50% threshold · ${pct}%</span>`;
+  return `<span class="chip chip-ok">${pct}% used</span>`;
 }
 
-async function initBudgets() {
+async function initBudgetsAlerts() {
   const view = document.getElementById("budget-view");
   const form = document.getElementById("budget-form");
   try {
     const d = await api("/api/budgets");
+    const b = d.budgets || {};
+    // Contract shape: {usage, moneyPct, carbonPct, forecast, teamsUsage[]};
+    // the current server returns usage {moneyUsed, carbonKgUsed} without
+    // forecast/teams — both are handled, missing forecast is stated.
+    const moneyUsed = d.usage?.moneyUsed ?? 0;
+    const carbonUsed = d.usage?.carbonKgUsed ?? 0;
+    const moneyPct = d.moneyPct ?? (b.moneyBudgetUsd ? (moneyUsed / b.moneyBudgetUsd) * 100 : 0);
+    const carbonPct = d.carbonPct ?? (b.carbonBudgetKg ? (carbonUsed / b.carbonBudgetKg) * 100 : 0);
+    const fc = d.forecast || {};
+    const forecastTxt = fc.projectedMoney !== undefined
+      ? `Forecast month-end: ${fmtMoney(fc.projectedMoney)} · ${Number(fc.projectedCarbon || 0).toFixed(2)} kg CO₂ · ${fc.breach ? "forecast breach — will exceed budget" : "within budget on current pace"}`
+      : "Forecast month-end: not available — the budget API does not return a forecast yet.";
+    const teamsRows = (d.teamsUsage || []).map((t) => `<tr><td>${esc(t.team || t.name || "")}</td><td class="num">${fmtMoney(t.moneyUsed)}</td><td class="num">${Number(t.carbonKgUsed || 0).toFixed(2)} kg</td><td class="num">${t.moneyPct === undefined ? "—" : Number(t.moneyPct).toFixed(1) + "%"}</td></tr>`).join("");
     view.innerHTML = `
     <div class="cards-3">
-      <div class="card"><h3>Money budget</h3><p><strong>$${d.usage.moneyUsed.toFixed(2)}</strong> of $${d.budgets.moneyBudgetUsd.toFixed(2)} used (${d.moneyPct}%)</p>${progressBar(d.moneyPct)}</div>
-      <div class="card"><h3>Carbon budget</h3><p><strong>${d.usage.carbonKgUsed.toFixed(2)} kg</strong> of ${d.budgets.carbonBudgetKg.toFixed(2)} kg used (${d.carbonPct}%)</p>${progressBar(d.carbonPct)}</div>
-      <div class="card"><h3>Alerts</h3><p>Warnings fire at 80% of a budget; an “exceeded” alert fires at 100%. Rescheduling a workload always creates an alert.</p></div>
-    </div>`;
-    form.moneyBudgetUsd.value = d.budgets.moneyBudgetUsd;
-    form.carbonBudgetKg.value = d.budgets.carbonBudgetKg;
-  } catch (e) { view.innerHTML = `<p class="form-error">${esc(e.message)}</p>`; }
+      <div class="card"><h3>Money budget</h3><p><strong>${fmtMoney(moneyUsed)}</strong> of ${fmtMoney(b.moneyBudgetUsd)} used ${pctChip(Number(moneyPct.toFixed(1)))}</p>${progressBar(moneyPct)}</div>
+      <div class="card"><h3>Carbon budget</h3><p><strong>${Number(carbonUsed).toFixed(2)} kg</strong> of ${Number(b.carbonBudgetKg).toFixed(2)} kg used ${pctChip(Number(carbonPct.toFixed(1)))}</p>${progressBar(carbonPct)}</div>
+      <div class="card"><h3>Forecast</h3><p>${esc(forecastTxt)}</p><p class="muted small">Alerts fire at 50/75/90/100% of each budget. Rescheduling a workload always creates an alert.</p></div>
+    </div>
+    ${teamsRows ? `<div class="table-wrap"><table class="table"><thead><tr><th>Team</th><th class="num">Money used</th><th class="num">Carbon used</th><th class="num">% of team budget</th></tr></thead><tbody>${teamsRows}</tbody></table></div><p class="table-actions"><a class="btn btn-outline btn-sm" href="/api/export.csv">Export CSV</a></p>` : `<p class="muted small">No per-team budget usage yet — set team budgets in Settings to see them here.</p>`}`;
+    form.moneyBudgetUsd.value = b.moneyBudgetUsd ?? "";
+    form.carbonBudgetKg.value = b.carbonBudgetKg ?? "";
+  } catch (e) { view.innerHTML = apiErrorHTML(e, "budgets"); }
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const errEl = document.getElementById("budget-error");
@@ -344,40 +624,106 @@ async function initBudgets() {
       location.reload();
     } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
   });
-}
-
-async function initAlerts() {
+  // Alerts (GET /api/alerts, existing).
   const box = document.getElementById("alert-list");
-  async function load() {
+  async function loadAlerts() {
     try {
       const { alerts, unread } = await api("/api/alerts");
       const badge = document.getElementById("alert-badge");
       if (badge) badge.textContent = unread;
       if (alerts.length === 0) {
-        box.innerHTML = `<div class="empty-state"><p>No alerts yet. Budget warnings appear here at 80% and 100% of your budgets, and whenever a workload is rescheduled.</p></div>`;
+        box.innerHTML = `<div class="empty-state"><p>No alerts yet. Budget warnings appear here at 50/75/90/100% of your budgets, and whenever a workload is rescheduled.</p></div>`;
         return;
       }
-      box.innerHTML = alerts.map((a) => `<article class="alert-row ${a.read ? "" : "alert-unread"}">
+      box.innerHTML = alerts.map((a) => {
+        const breach = /exceeded|breach/i.test(a.type || a.title || "");
+        const warn = /warning|80%|75%|90%/i.test(a.type || a.title || "");
+        return `<article class="alert-row ${a.read ? "" : "alert-unread"} ${breach ? "alert-breach" : warn ? "alert-warn" : ""}">
         <h3>${esc(a.title)} ${a.read ? "" : '<span class="tag-sample">Unread</span>'}</h3>
         <p>${esc(a.message)}</p><p class="when">${fmtDate(a.createdAt)} · ${esc(a.type)}</p>
         ${a.read ? "" : `<button class="btn btn-outline btn-sm" data-read="${a.id}">Mark as read</button>`}
-      </article>`).join("");
+      </article>`;
+      }).join("");
       box.querySelectorAll("[data-read]").forEach((b) => b.addEventListener("click", async () => {
         await api(`/api/alerts/${b.dataset.read}/read`, { method: "POST" });
-        load();
+        loadAlerts();
       }));
-    } catch (e) { box.innerHTML = `<p class="form-error">${esc(e.message)}</p>`; }
+    } catch (e) { box.innerHTML = apiErrorHTML(e, "alerts"); }
   }
-  await load();
-  document.getElementById("mark-all-read").addEventListener("click", async () => {
-    const { alerts } = await api("/api/alerts");
-    for (const a of alerts.filter((x) => !x.read)) await api(`/api/alerts/${a.id}/read`, { method: "POST" });
-    toast("All alerts marked as read");
-    load();
+  await loadAlerts();
+  document.getElementById("mark-all-read")?.addEventListener("click", async () => {
+    try {
+      const { alerts } = await api("/api/alerts");
+      for (const a of alerts.filter((x) => !x.read)) await api(`/api/alerts/${a.id}/read`, { method: "POST" });
+      toast("All alerts marked as read");
+      loadAlerts();
+    } catch (e) { toast(e.message); }
   });
+  loadFreshness(document.querySelector("[data-freshness]"));
 }
 
-async function initHistory() {
+// --- Anomalies ------------------------------------------------------------------
+async function initAnomalies() {
+  const box = document.getElementById("anomalies-list");
+  async function load() {
+    try {
+      const d = await api("/api/anomalies");
+      const list = d.anomalies || [];
+      if (list.length === 0) {
+        box.innerHTML = `<div class="empty-state"><p>No anomalies detected.</p><p class="muted small">Anomaly detection compares cost and carbon against a trailing-30-day baseline, by dimension. Run it above, or wait for the scheduled run.</p></div>`;
+        return;
+      }
+      box.innerHTML = `<div class="table-wrap"><table class="table"><thead><tr><th>Anomaly</th><th>Dimension</th><th>Detected</th><th>Severity</th><th>Status</th><th></th></tr></thead><tbody>
+      ${list.map((a) => `<tr><td>${esc(a.title || a.description || a.id)}<span class="muted small"><br>${esc(a.detail || a.rootCause || "")}</span></td><td>${esc(a.dimension || a.scope || "")}</td><td>${fmtDate(a.detectedAt || a.createdAt)}</td><td>${esc(a.severity || "")}</td><td>${esc(a.status || "open")}</td>
+      <td class="num">${a.status !== "acknowledged" && a.status !== "resolved" ? `<button class="btn btn-outline btn-sm" data-ack="${a.id}">Acknowledge</button> ` : ""}${a.status !== "resolved" ? `<button class="btn btn-gold btn-sm" data-resolve="${a.id}">Resolve</button>` : ""}</td></tr>`).join("")}
+      </tbody></table></div><p class="table-actions"><a class="btn btn-outline btn-sm" href="/api/export.csv">Export CSV</a></p>`;
+      box.querySelectorAll("[data-ack]").forEach((b) => b.addEventListener("click", async () => {
+        try { await api(`/api/anomalies/${b.dataset.ack}/acknowledge`, { method: "POST" }); toast("Anomaly acknowledged"); load(); }
+        catch (e) { toast(e.message); }
+      }));
+      box.querySelectorAll("[data-resolve]").forEach((b) => b.addEventListener("click", async () => {
+        try { await api(`/api/anomalies/${b.dataset.resolve}/resolve`, { method: "POST" }); toast("Anomaly resolved"); load(); }
+        catch (e) { toast(e.message); }
+      }));
+    } catch (e) { box.innerHTML = apiErrorHTML(e, "anomalies"); }
+  }
+  await load();
+  document.getElementById("detect-anomalies-btn")?.addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    try { await api("/api/anomalies/detect", { method: "POST" }); toast("Anomaly detection run complete"); await load(); }
+    catch (err) { toast(err.message); }
+    e.target.disabled = false;
+  });
+  loadFreshness(document.querySelector("[data-freshness]"));
+}
+
+// --- Reports / Exports ------------------------------------------------------------
+async function initReports() {
+  const reportsBox = document.getElementById("reports-list");
+  try {
+    const d = await api("/api/reports");
+    const list = d.reports || [];
+    if (list.length === 0) {
+      reportsBox.innerHTML = `<div class="empty-state"><p>No saved reports yet.</p><p class="muted small">Exports below are always available — the savings report and the audit log can be downloaded as CSV right now.</p></div>`;
+    } else {
+      reportsBox.innerHTML = `<div class="table-wrap"><table class="table"><thead><tr><th>Report</th><th>Kind</th><th>Period</th><th>Created</th><th>Status</th></tr></thead><tbody>
+      ${list.map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(r.kind || "")}</td><td>${esc(r.period || "")}</td><td>${fmtDate(r.createdAt)}</td><td>${esc(r.status || "")}</td></tr>`).join("")}</tbody></table></div>`;
+    }
+  } catch (e) { reportsBox.innerHTML = apiErrorHTML(e, "reports"); }
+
+  const recBox = document.getElementById("reconciliation-view");
+  try {
+    const r = await api("/api/reconciliation");
+    if (!r.connected) {
+      recBox.innerHTML = `<div class="empty-state"><p><strong>Reconciliation is not connected.</strong></p><p>${esc(r.note || "The AWS Sustainability API has not been connected, so CarbonShift totals cannot be reconciled against provider-reported carbon yet.")}</p><p class="muted small">Connect it in Settings — until then, CarbonShift figures are labelled as estimated from billing + grid data, not provider-reconciled.</p></div>`;
+    } else {
+      recBox.innerHTML = `<div class="table-wrap"><table class="table"><thead><tr><th>Period</th><th class="num">CarbonShift</th><th class="num">AWS reported</th><th class="num">Variance</th><th>Explained</th></tr></thead><tbody>
+      <tr><td>${esc(r.period || "")}</td><td class="num">${Number(r.carbonshiftKg).toFixed(2)} kg</td><td class="num">${Number(r.awsKg).toFixed(2)} kg</td><td class="num">${Number(r.varianceKg).toFixed(2)} kg (${Number(r.variancePct).toFixed(1)}%)</td><td>${esc(r.varianceExplained || "")}</td></tr></tbody></table></div>
+      <p class="muted small">Source: ${esc(r.source || "AWS Sustainability API")} · As of ${fmtDate(r.asOf)} · ${esc(r.note || "")}</p>`;
+    }
+  } catch (e) { recBox.innerHTML = apiErrorHTML(e, "reconciliation"); }
+
+  // History + audit (existing APIs).
   const box = document.getElementById("history-list");
   try {
     const { workloads } = await api("/api/workloads");
@@ -386,14 +732,12 @@ async function initHistory() {
       for (const h of (w.history || [])) events.push({ ...h, workload: w.name, workloadId: w.id });
     }
     events.sort((a, b) => new Date(b.at) - new Date(a.at));
-    if (events.length === 0) {
-      box.innerHTML = `<div class="empty-state"><p>No history yet.</p></div>`;
-      return;
-    }
-    box.innerHTML = events.map((e) => `<article class="history-row">
+    box.innerHTML = events.length === 0
+      ? `<div class="empty-state"><p>No history yet.</p></div>`
+      : events.map((e) => `<article class="history-row">
       <p><strong>${esc(e.action)}</strong> — <a href="/workloads/${e.workloadId}">${esc(e.workload)}</a></p>
       <p>${esc(e.detail)}</p><p class="when">${fmtDate(e.at)}</p></article>`).join("");
-  } catch (e) { box.innerHTML = `<p class="form-error">${esc(e.message)}</p>`; }
+  } catch (e) { box.innerHTML = apiErrorHTML(e, "history"); }
   const auditBox = document.getElementById("audit-list");
   if (auditBox) {
     try {
@@ -403,10 +747,38 @@ async function initHistory() {
         : audit.map((a) => `<article class="history-row">
         <p><strong>${esc(a.action)}</strong>${a.workloadName ? ` — ${esc(a.workloadName)}` : ""}</p>
         <p>${esc(a.detail)}</p><p class="when">${fmtDate(a.at)} · ${esc(a.userEmail)}</p></article>`).join("");
-    } catch (e) { auditBox.innerHTML = `<p class="form-error">${esc(e.message)}</p>`; }
+    } catch (e) { auditBox.innerHTML = apiErrorHTML(e, "audit log"); }
   }
+  loadFreshness(document.querySelector("[data-freshness]"));
 }
 
+// --- Methodology ------------------------------------------------------------------
+async function initMethodology() {
+  try {
+    const m = await api("/api/methodology");
+    const set = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined && v !== null && v !== "") el.textContent = v; };
+    set("meth-version", m.version || m.methodologyVersion);
+    set("meth-pue", m.pue);
+    set("meth-utilisation", m.utilisation);
+    set("meth-grid", m.gridSources ? (Array.isArray(m.gridSources) ? m.gridSources.join("; ") : m.gridSources) : undefined);
+    set("meth-lbm", m.lbm || m.marketBased);
+    set("meth-embodied", m.embodied);
+    set("meth-sci", m.sci);
+    set("meth-restatement", m.restatementPolicy);
+    if (m.formula) {
+      const f = document.getElementById("meth-formula");
+      if (f) f.nextElementSibling.textContent = m.formula;
+    }
+  } catch (e) {
+    const note = document.getElementById("meth-unavailable");
+    if (note) note.hidden = false;
+    // The static formula section above still stands — it is the method the
+    // scheduler uses, not data fetched from the API.
+  }
+  loadFreshness(document.querySelector("[data-freshness]"));
+}
+
+// --- Settings -----------------------------------------------------------------------
 async function initSettings() {
   try {
     const { user } = await api("/api/auth/me");
@@ -439,6 +811,47 @@ async function initSettings() {
       toast("Organisation saved");
     } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
   });
+
+  // Connections (GET /api/connections).
+  const connBox = document.getElementById("connections-view");
+  try {
+    const c = await api("/api/connections");
+    const aws = c.aws || {};
+    const em = c.electricityMaps || {};
+    connBox.innerHTML = `<div class="table-wrap"><table class="table"><thead><tr><th>Connection</th><th>Status</th><th>Detail</th></tr></thead><tbody>
+    <tr><td>AWS billing (CUR/FOCUS)</td><td>${esc(aws.status || "not connected")}</td><td>${esc(aws.note || "")}${aws.roleArn ? `<br>Role: ${esc(aws.roleArn)}` : ""}${aws.externalId ? `<br>External ID set` : ""}${aws.curDetected ? `<br>CUR detected` : ""}${aws.lastSyncAt ? `<br>Last sync ${fmtDate(aws.lastSyncAt)}` : ""}</td></tr>
+    <tr><td>Electricity Maps</td><td>${em.configured ? "configured" : "not configured"}</td><td>${em.configured ? "Grid intensity for regions beyond the free UK/France feeds." : "Not configured — UK uses the free NESO API and France uses RTE/ENTSO-E."}</td></tr>
+    </tbody></table></div>`;
+  } catch (e) {
+    connBox.innerHTML = `<div class="empty-state"><p><strong>Connections could not be loaded.</strong></p><p>${esc(e.message)}</p><p class="muted small">AWS billing is read-only by design. Until the connection API responds, billing stays “not connected” rather than guessed.</p></div>`;
+  }
+
+  // Members (GET /api/members, POST /api/members/invite).
+  const membersBox = document.getElementById("members-list");
+  async function loadMembers() {
+    try {
+      const d = await api("/api/members");
+      const list = d.members || [];
+      membersBox.innerHTML = list.length === 0
+        ? `<div class="empty-state"><p>No team members yet — invite the first one below.</p></div>`
+        : `<div class="table-wrap"><table class="table"><thead><tr><th>Email</th><th>Role</th><th>Status</th></tr></thead><tbody>
+        ${list.map((m) => `<tr><td>${esc(m.email)}</td><td>${esc(m.role)}</td><td>${esc(m.status)}</td></tr>`).join("")}</tbody></table></div>`;
+    } catch (e) { membersBox.innerHTML = apiErrorHTML(e, "team members"); }
+  }
+  await loadMembers();
+  document.getElementById("invite-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById("invite-error");
+    errEl.hidden = true;
+    const fd = new FormData(e.target);
+    try {
+      await api("/api/members/invite", { method: "POST", body: { email: fd.get("email"), role: fd.get("role") } });
+      toast("Invite sent");
+      e.target.reset();
+      loadMembers();
+    } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
+  });
+
   document.getElementById("password-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const errEl = document.getElementById("password-error");
@@ -487,6 +900,7 @@ async function initSettings() {
       location.href = "/";
     } catch (e) { toast(e.message); }
   });
+  loadFreshness(document.querySelector("[data-freshness]"));
 }
 
 function initForgotPassword() {
@@ -518,7 +932,7 @@ function initAuthForms() {
     const fd = new FormData(signup);
     try {
       await api("/api/auth/signup", { method: "POST", body: Object.fromEntries(fd.entries()) });
-      location.href = "/dashboard";
+      location.href = "/overview";
     } catch (err) { toast(err.message); }
   });
   const login = document.getElementById("login-form");
@@ -527,8 +941,59 @@ function initAuthForms() {
     const fd = new FormData(login);
     try {
       await api("/api/auth/login", { method: "POST", body: Object.fromEntries(fd.entries()) });
-      location.href = "/dashboard";
+      location.href = "/overview";
     } catch (err) { toast(err.message); }
+  });
+}
+
+// --- Homepage: sticky anchor bar (active section underlined) ----------------
+// Progressive enhancement: without JS the anchor links still work; the
+// underline is only a visual cue, never required for navigation.
+function initHomeAnchorBar() {
+  const bar = document.querySelector(".anchor-bar");
+  if (!bar || !("IntersectionObserver" in window)) return;
+  const links = [...bar.querySelectorAll("[data-anchor]")];
+  if (!links.length) return;
+  const setActive = (id) => {
+    links.forEach((a) => a.classList.toggle("active", a.dataset.anchor === id));
+  };
+  const observer = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      if (e.isIntersecting) setActive(e.target.id);
+    }
+  }, { rootMargin: "-30% 0px -60% 0px" });
+  for (const a of links) {
+    const section = document.getElementById(a.dataset.anchor);
+    if (section) observer.observe(section);
+  }
+}
+
+// --- Homepage: qualifying form → existing POST /api/contact -----------------
+// /api/contact requires name, a valid email and a message, so the company
+// and role fields are composed into the message on submit.
+function initHomeContact() {
+  const form = document.getElementById("home-contact-form");
+  if (!form) return;
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const okEl = document.getElementById("home-contact-ok");
+    const errEl = document.getElementById("home-contact-error");
+    if (okEl) okEl.hidden = true;
+    if (errEl) errEl.hidden = true;
+    const fd = new FormData(form);
+    const name = String(fd.get("name") || "").trim();
+    const email = String(fd.get("email") || "").trim();
+    const company = String(fd.get("company") || "").trim();
+    const role = String(fd.get("role") || "").trim();
+    const message = `Team enquiry — Company: ${company || "not given"} · Role: ${role || "not given"}. Wants to talk about CarbonShift for their workloads.`;
+    try {
+      await api("/api/contact", { method: "POST", body: { name, email, message } });
+      if (okEl) okEl.hidden = false;
+      form.reset();
+    } catch (err) {
+      if (errEl) { errEl.textContent = err.message; errEl.hidden = false; }
+      else toast(err.message);
+    }
   });
 }
 
@@ -551,7 +1016,7 @@ function initLogout() {
   if (!link) return;
   link.addEventListener("click", async (e) => {
     e.preventDefault();
-    await api("/api/auth/logout", { method: "POST" });
+    try { await api("/api/auth/logout", { method: "POST" }); } catch { /* already logged out */ }
     location.href = "/";
   });
 }
@@ -595,14 +1060,19 @@ document.addEventListener("DOMContentLoaded", () => {
   initAuthForms();
   initForgotPassword();
   initContact();
+  initHomeAnchorBar();
+  initHomeContact();
   initLogout();
   initInstall();
-  if (page === "dashboard") initDashboard();
-  if (page === "workloads") initWorkloads();
+  // New page keys, plus legacy keys (the coordinator redirects the legacy
+  // URLs, but the old pages still render through the same inits).
+  if (page === "overview" || page === "dashboard") initOverview();
+  if (page === "explorer" || page === "workloads") initExplorer();
   if (page === "workload-detail") initWorkloadDetail();
-  if (page === "schedule") initSchedule();
-  if (page === "budgets") initBudgets();
-  if (page === "alerts") initAlerts();
-  if (page === "history") initHistory();
+  if (page === "recommendations" || page === "schedule") initRecommendations();
+  if (page === "budgets" || page === "alerts") initBudgetsAlerts();
+  if (page === "anomalies") initAnomalies();
+  if (page === "reports" || page === "history") initReports();
+  if (page === "methodology") initMethodology();
   if (page === "settings") initSettings();
 });

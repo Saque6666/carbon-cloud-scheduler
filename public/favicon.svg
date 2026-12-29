@@ -1,1 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect width="48" height="48" rx="10" fill="#0A0A0A"/><circle cx="24" cy="24" r="19" fill="#0A0A0A" stroke="#C9A227" stroke-width="2"/><path d="M24 11a13 13 0 1 0 13 13" fill="none" stroke="#D4AF37" stroke-width="3" stroke-linecap="round"/><path d="M24 15v9l6 4" fill="none" stroke="#D4AF37" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="M30 9l3 4-5 1z" fill="#C9A227"/><path d="M15 31c3-2 6-2 9 0" fill="none" stroke="#C9A227" stroke-width="2" stroke-linecap="round"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect width="64" height="64" rx="14" fill="#FFFFFF"/>
+  <polygon points="33,8 28,15 38,15" fill="#C9A227"/>
+  <rect x="12" y="38" width="6" height="14" fill="#1A1A1A"/>
+  <rect x="21" y="30" width="6" height="22" fill="#1A1A1A"/>
+  <rect x="30" y="18" width="6" height="34" fill="#C9A227"/>
+  <rect x="39" y="34" width="6" height="18" fill="#1A1A1A"/>
+  <rect x="48" y="40" width="6" height="12" fill="#1A1A1A"/>
+  <rect x="10" y="52" width="44" height="2.5" fill="#C9A227"/>
+</svg>

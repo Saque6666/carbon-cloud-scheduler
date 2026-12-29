@@ -26,6 +26,82 @@ immediately in the cleanest available region.
 | `amplify.yml` | Amplify Hosting build spec for the frontend. |
 | `template.yaml` | AWS SAM template deploying everything above in one stack. |
 | `ARCHITECTURE.md` | Architecture diagram, data flow, Green Score formula, region and price tables. |
+| `carbonshift-readonly.yaml` | **Read-only onboarding template** — creates one IAM role (`CarbonShiftReadOnly`) CarbonShift assumes to read billing/carbon data. No write permissions. See "Read-only AWS onboarding" below. |
+
+## Read-only AWS onboarding — connect your AWS account (5 minutes)
+
+This is how CarbonShift reads your real AWS spend and carbon data. It is
+modelled on CloudZero's 5-minute read-only CloudFormation onboarding and
+CAST AI's read-only-first agent (market research report, §2
+Security/compliance and §2 Onboarding): connect read-only first, prove
+value on your own data, and only then — separately, explicitly, per job —
+opt in to execution.
+
+**The 5-minute connect flow:**
+
+1. **In CarbonShift, open Settings → Connections.** CarbonShift shows your
+   account's external ID (a random 32-hex-character secret, generated once
+   per account) and the AWS account ID to trust. Copy both.
+2. **Deploy the template in your AWS account** (payer/billing account
+   first — member accounts link automatically once the payer is connected):
+   ```bash
+   aws cloudformation deploy \
+     --template-file aws/carbonshift-readonly.yaml \
+     --stack-name carbonshift-readonly \
+     --capabilities CAPABILITY_NAMED_IAM \
+     --parameter-overrides \
+       CarbonShiftAccountId=<account ID from step 1> \
+       ExternalId=<external ID from step 1> \
+       CurBucketName=<your CUR bucket, or omit the parameter>
+   ```
+   The template creates exactly one IAM role and nothing else. Review it
+   before deploying — it is intentionally short.
+3. **Paste the `RoleArn` stack output into CarbonShift** (Settings →
+   Connections). The connection is recorded as **pending-verification** —
+   a pasted ARN alone is never reported as "connected".
+4. **CarbonShift verifies the role** (assumes it and probes Cost Explorer)
+   and detects your hourly CUR automatically. **Your first recommendation
+   on real data appears within a day** — no manual CSV upload is the only
+   path, and no data is invented while detection is pending.
+
+**What the role can do — and what it cannot:**
+
+- It can **read**: Cost Explorer (`ce:Get*`, `ce:Describe*`), CUR
+  definitions (`cur:Get*`, `cur:Describe*`), billing views
+  (`aws-portal:ViewBilling`), estimated carbon emissions
+  (`sustainability:GetEstimatedCarbonEmissions`, for monthly
+  reconciliation), instance types (`ec2:Describe*`, rightsizing context),
+  and — only if you supply a CUR bucket name — `s3:GetObject` /
+  `s3:ListBucket` on that one bucket.
+- It **cannot write anything, anywhere**: no `Put*`, `Delete*`,
+  `Start*`, `Stop*` or `Modify*` permission exists in the template, and
+  CarbonShift cannot start, stop, modify or delete any resource in your
+  account through this role.
+
+**The external-ID mechanism:** the role's trust policy allows only the
+CarbonShift account ID you supply, and only when the caller presents your
+account's external ID (`sts:ExternalId`). Without that exact value the
+role cannot be assumed — this stops the confused-deputy attack where
+another AWS account re-uses your role. The external ID is generated once
+per CarbonShift account and re-used if you re-connect, so you never have
+to re-deploy the template. Treat it like a password: it is shown in the
+app and passed as a CloudFormation parameter, never committed to the repo.
+
+**Execution is a separate, explicit opt-in — never implied by
+connecting.** Connecting the read-only role authorises recommendations
+only. Scheduling (executing) a job requires a separate, explicit,
+per-job approval in the app, and can be revoked at any time by deleting
+the CloudFormation stack (`aws cloudformation delete-stack
+--stack-name carbonshift-readonly`) or by removing the connection in
+CarbonShift. There is no "autopilot" mode that turns itself on.
+
+**Current limits (stated plainly):** verification of a saved RoleArn is
+not yet implemented — a saved connection stays "pending-verification"
+until the verification run (STS + Cost Explorer probe) is built, which
+needs a real AWS account to test against. No AWS account exists for this
+project yet, so nothing here has been deployed or verified live against
+AWS. The template itself is reviewed and syntactically valid YAML with
+exactly the read-only actions above.
 
 ## Prerequisites
 

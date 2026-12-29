@@ -22,6 +22,16 @@ import {
 import { exampleWorkflows, defaultBudgets } from "./seed.mjs";
 import { TIMEZONES } from "./timezone.mjs";
 import { layout, pages } from "./views.mjs";
+import { uploadBilling, billingSummary, billingLines, billingExportCsv, allocationSummary, allocationFields } from "./api-billing.mjs";
+import { methodologyDoc, reconciliation } from "./api-methodology.mjs";
+import { listRecommendations, recommendationAction as recommendationActionHandler, recordActual } from "./api-recommendations.mjs";
+import { budgetsWithForecast, detectAndStore, listAnomalies, anomalyAction } from "./api-budgets-anomalies.mjs";
+import { getConnections, saveAwsConnection, listMembers, inviteMember, setMemberRole, removeMember, googleSignIn, auditExportCsv } from "./api-security.mjs";
+import { assertRole } from "./rbac.mjs";
+import { runBacktest } from "./backtest.mjs";
+import { dryRunSchedule } from "./engine.mjs";
+import { forecastBreach } from "./budget-forecast.mjs";
+import { METHODOLOGY_VERSION } from "./methodology.mjs";
 
 export const VERSION = "1.0.0";
 const PORT = process.env.PORT || 3000;
@@ -199,6 +209,37 @@ async function requireAuth(req, res) {
   return auth;
 }
 
+// RBAC (M10): resolve the caller's role from the org members list and
+// enforce the permission matrix in src/rbac.mjs. A fresh account with no
+// members yet is owned by its creator (role "owner"). Returns the role, or
+// null after sending a 403.
+async function memberListFor(userId) {
+  try {
+    const docs = await readCollection("members");
+    const doc = docs[userId];
+    return Array.isArray(doc?.members) ? doc.members : [];
+  } catch {
+    return [];
+  }
+}
+
+async function requireRole(req, res, auth, action) {
+  const members = await memberListFor(auth.user.id);
+  try {
+    // The signed-in user owns this account (single-user account model:
+    // the members list holds invited teammates, who have no separate
+    // login yet). An explicit owner role wins in roleOf, so the owner is
+    // never locked out of their own account by inviting a member — the
+    // previous code returned null for the owner once the members list was
+    // non-empty, which made every RBAC-guarded route (reports, audit CSV,
+    // billing CSV) 403 for the owner.
+    return assertRole({ ...auth.user, role: "owner" }, members, action);
+  } catch (e) {
+    err(res, e.status || 403, e.message);
+    return null;
+  }
+}
+
 // Mint a server session (30 days) and persist it. In Firebase mode the
 // Firebase tokens ride in the session record so later requests can act on
 // the user's behalf in Firestore.
@@ -315,20 +356,37 @@ async function checkBudgetAlerts(userId) {
   const moneyPct = budget.moneyBudgetUsd > 0 ? (usage.moneyUsed / budget.moneyBudgetUsd) * 100 : 0;
   const carbonPct = budget.carbonBudgetKg > 0 ? (usage.carbonKgUsed / budget.carbonBudgetKg) * 100 : 0;
   const created = [];
-  const level = (pct) => (pct >= 100 ? 100 : pct >= 80 ? 80 : 0);
+  // Harness pattern: alerts fire at 50/75/90/100% of each budget.
+  const level = (pct) => (pct >= 100 ? 100 : pct >= 90 ? 90 : pct >= 75 ? 75 : pct >= 50 ? 50 : 0);
   const moneyLevel = level(moneyPct);
   const carbonLevel = level(carbonPct);
   if (moneyLevel > (budget.moneyAlertLevel || 0)) {
     created.push(await createAlert(userId, moneyLevel >= 100 ? "budget-exceeded" : "budget-warning",
-      moneyLevel >= 100 ? "Money budget exceeded" : "Money budget 80% used",
+      moneyLevel >= 100 ? "Money budget exceeded" : `Money budget ${moneyLevel}% used`,
       `You have used $${usage.moneyUsed.toFixed(2)} of your $${budget.moneyBudgetUsd.toFixed(2)} monthly money budget (${Math.round(moneyPct)}%).`));
   }
   if (carbonLevel > (budget.carbonAlertLevel || 0)) {
     created.push(await createAlert(userId, carbonLevel >= 100 ? "budget-exceeded" : "budget-warning",
-      carbonLevel >= 100 ? "Carbon budget exceeded" : "Carbon budget 80% used",
+      carbonLevel >= 100 ? "Carbon budget exceeded" : `Carbon budget ${carbonLevel}% used`,
       `You have used ${usage.carbonKgUsed.toFixed(2)} kg of your ${budget.carbonBudgetKg.toFixed(2)} kg monthly carbon budget (${Math.round(carbonPct)}%).`));
   }
-  if (moneyLevel !== (budget.moneyAlertLevel || 0) || carbonLevel !== (budget.carbonAlertLevel || 0)) {
+  // Forecast breach: at the current daily rate the budget will be exceeded
+  // by month-end. Alert once per month per budget (tracked on the doc).
+  const now = new Date();
+  const monthKey = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+  const daysInMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)).getUTCDate();
+  const breach = forecastBreach(usage, budget, now.getUTCDate(), daysInMonth);
+  let changed = moneyLevel !== (budget.moneyAlertLevel || 0) || carbonLevel !== (budget.carbonAlertLevel || 0);
+  if (breach.breached && budget.forecastAlertMonth !== monthKey) {
+    created.push(await createAlert(userId, "forecast-breach", "Forecast: budget breach expected",
+      breach.message));
+    budget.forecastAlertMonth = monthKey;
+    changed = true;
+  } else if (!breach.breached && budget.forecastAlertMonth) {
+    budget.forecastAlertMonth = null;
+    changed = true;
+  }
+  if (changed) {
     budget.moneyAlertLevel = moneyLevel;
     budget.carbonAlertLevel = carbonLevel;
     budgets[userId] = budget;
@@ -632,6 +690,11 @@ function sanitizeWorkloadInput(body) {
     computeUnits: body.computeUnits === undefined || body.computeUnits === "" ? 1 : Number(body.computeUnits),
     instanceType: body.instanceType || "t3.medium",
     regionPreference: body.regionPreference || "any",
+    // Allocation (M4): team / project / tags, and the scheduler flexibility
+    // flag (M6: "strict" pins the region preference, "flexible" allows
+    // substitution). allocationFields trims and dedupes; see src/billing.mjs.
+    ...allocationFields(body),
+    flexibility: body.flexibility === "strict" ? "strict" : "flexible",
   };
 }
 
@@ -713,15 +776,30 @@ async function apiWorkloadDelete(req, res, auth, id) {
 }
 
 async function apiWorkloadSchedule(req, res, auth, id) {
+  const found = await getOwnWorkload(req, res, auth, id);
+  if (!found) return;
+  const { workloads, workload } = found;
+  // Dry-run (M6): return the plan without persisting anything and without
+  // the email-verification gate — planning is read-only, like viewing
+  // candidate windows. A dry-run never creates an audit entry or an alert.
+  let body = {};
+  try { body = await readBody(req); } catch { body = {}; }
+  if (body.dryRun === true) {
+    try {
+      const intensities = await currentIntensities();
+      const overrides = overridesFromIntensities(intensities);
+      const result = dryRunSchedule(workload, { now: new Date(), overrides, defaultRegion: auth.user.defaultRegion || "ap-southeast-1" });
+      return sendJson(res, 200, { dryRun: true, workload, result });
+    } catch (e) {
+      return err(res, 400, e.message);
+    }
+  }
   // Email verification gate (Firebase mode): scheduling is a real action on
   // a real account, so the email must be verified first. Viewing windows and
   // managing workloads is still allowed unverified.
   if (firebaseEnabled() && auth.user.emailVerified === false) {
     return err(res, 403, "Please verify your email address before scheduling. Use the verification link sent to your inbox, or resend it from Settings.");
   }
-  const found = await getOwnWorkload(req, res, auth, id);
-  if (!found) return;
-  const { workloads, workload } = found;
   const wasScheduled = workload.status === "scheduled" && workload.scheduledWindow;
   let result;
   try {
@@ -772,7 +850,16 @@ async function apiWorkloadComplete(req, res, auth, id) {
   await writeCollection("workloads", workloads);
   await addAudit(req, auth.user, "completed", id, workload.name, `Workload "${workload.name}" marked completed`);
   await checkBudgetAlerts(auth.user.id);
-  sendJson(res, 200, { workload });
+  // Actual vs forecast (M5): verify the run against real grid history where
+  // one exists (UK/NESO). Best-effort — if history is unavailable the
+  // completion still stands and the reason is recorded on the workload.
+  let finalWorkload = workload;
+  try {
+    finalWorkload = await recordActual(auth.user.id, id);
+  } catch {
+    finalWorkload = (await readCollection("workloads"))[id] || workload;
+  }
+  sendJson(res, 200, { workload: finalWorkload });
 }
 
 async function apiWindows(req, res, auth, url) {
@@ -806,11 +893,28 @@ async function apiBudgetsGet(req, res, auth) {
   const [budgets, workloads] = await Promise.all([readCollection("budgets"), readCollection("workloads")]);
   const budget = budgets[auth.user.id] || defaultBudgets();
   const usage = budgetUsage(workloads, auth.user.id);
+  // Forecast + per-team usage (M7) ride on the same response so the
+  // Budgets & Alerts page can show them without a second round-trip.
+  const fc = await budgetsWithForecast(auth.user.id);
   sendJson(res, 200, {
-    budgets: { moneyBudgetUsd: budget.moneyBudgetUsd, carbonBudgetKg: budget.carbonBudgetKg },
+    budgets: { moneyBudgetUsd: budget.moneyBudgetUsd, carbonBudgetKg: budget.carbonBudgetKg, teams: budget.teams || {} },
     usage,
     moneyPct: budget.moneyBudgetUsd > 0 ? round2((usage.moneyUsed / budget.moneyBudgetUsd) * 100) : 0,
     carbonPct: budget.carbonBudgetKg > 0 ? round2((usage.carbonKgUsed / budget.carbonBudgetKg) * 100) : 0,
+    forecast: {
+      projectedMoney: fc.forecast.projectedMoney,
+      projectedCarbon: fc.forecast.projectedCarbon,
+      dailyRateMoney: fc.forecast.dailyRateMoney,
+      dailyRateCarbon: fc.forecast.dailyRateCarbon,
+      breach: fc.breach.breached,
+      message: fc.breach.message,
+      method: fc.forecast.method,
+    },
+    teamsUsage: fc.teams.map((t) => ({
+      team: t.team, moneyUsed: t.moneyUsed, carbonKgUsed: t.carbonKgUsed,
+      moneyPct: t.moneyPct, carbonPct: t.carbonPct,
+      moneyBudgetUsd: t.moneyBudgetUsd, carbonBudgetKg: t.carbonBudgetKg,
+    })),
   });
 }
 
@@ -820,18 +924,36 @@ async function apiBudgetsPut(req, res, auth) {
   const carbonBudgetKg = Number(body.carbonBudgetKg);
   if (!Number.isFinite(moneyBudgetUsd) || moneyBudgetUsd < 0) return err(res, 400, "Money budget must be 0 or more");
   if (!Number.isFinite(carbonBudgetKg) || carbonBudgetKg < 0) return err(res, 400, "Carbon budget must be 0 or more");
+  // Per-team budgets (M7): { teamName: { moneyBudgetUsd, carbonBudgetKg } }.
+  // Omitted entirely means "keep the stored teams"; an empty object clears them.
+  let teams = undefined;
+  if (body.teams !== undefined && body.teams !== null) {
+    if (typeof body.teams !== "object" || Array.isArray(body.teams)) return err(res, 400, "Teams must be an object keyed by team name");
+    teams = {};
+    for (const [name, tb] of Object.entries(body.teams)) {
+      const clean = String(name || "").trim();
+      if (!clean || clean.length > 80) return err(res, 400, "Team names must be 1-80 characters");
+      const m = Number(tb?.moneyBudgetUsd);
+      const c = Number(tb?.carbonBudgetKg);
+      if (!Number.isFinite(m) || m < 0) return err(res, 400, `Money budget for team "${clean}" must be 0 or more`);
+      if (!Number.isFinite(c) || c < 0) return err(res, 400, `Carbon budget for team "${clean}" must be 0 or more`);
+      teams[clean] = { moneyBudgetUsd: m, carbonBudgetKg: c };
+    }
+  }
   const budgets = await readCollection("budgets");
   const prev = budgets[auth.user.id] || defaultBudgets();
   budgets[auth.user.id] = {
     moneyBudgetUsd, carbonBudgetKg,
+    teams: teams !== undefined ? teams : (prev.teams || {}),
     moneyAlertLevel: prev.moneyAlertLevel || 0, carbonAlertLevel: prev.carbonAlertLevel || 0,
+    forecastAlertMonth: prev.forecastAlertMonth || null,
     updatedAt: new Date().toISOString(),
   };
   await writeCollection("budgets", budgets);
   await addAudit(req, auth.user, "budgets-updated", null, null,
-    `Monthly budgets set to $${moneyBudgetUsd} and ${carbonBudgetKg} kg CO₂`);
+    `Monthly budgets set to $${moneyBudgetUsd} and ${carbonBudgetKg} kg CO₂${teams !== undefined ? ` (${Object.keys(teams).length} team budget${Object.keys(teams).length === 1 ? "" : "s"})` : ""}`);
   await checkBudgetAlerts(auth.user.id);
-  sendJson(res, 200, { budgets: { moneyBudgetUsd, carbonBudgetKg } });
+  sendJson(res, 200, { budgets: { moneyBudgetUsd, carbonBudgetKg, teams: budgets[auth.user.id].teams } });
 }
 
 async function apiAlertsList(req, res, auth) {
@@ -931,6 +1053,374 @@ async function apiAuditList(req, res, auth) {
   sendJson(res, 200, { audit: mine });
 }
 
+// --- Enterprise routes (M1–M11) -------------------------------------------
+// Each handler delegates to the feature module and maps its errors to an
+// HTTP status (modules throw Error with .status where the status is known).
+
+function handlerError(res, e, fallbackStatus = 400) {
+  err(res, e.status || fallbackStatus, e.message || "Request failed");
+}
+
+async function apiBillingUploadRoute(req, res, auth) {
+  if (!(await requireRole(req, res, auth, "manage-connections"))) return;
+  const body = await readBody(req);
+  try {
+    const result = await uploadBilling(
+      { filename: body.filename, csv: body.csv, invoiceTotalUsd: body.invoiceTotalUsd },
+      auth.user.id
+    );
+    sendJson(res, 200, result);
+  } catch (e) { handlerError(res, e); }
+}
+
+async function apiBillingSummaryRoute(req, res, auth, url) {
+  try {
+    sendJson(res, 200, await billingSummary(auth.user.id, url.searchParams.get("period") || undefined));
+  } catch (e) { handlerError(res, e); }
+}
+
+async function apiBillingLinesRoute(req, res, auth, url) {
+  const q = url.searchParams;
+  try {
+    sendJson(res, 200, await billingLines(auth.user.id, {
+      period: q.get("period") || undefined,
+      team: q.get("team") || undefined,
+      region: q.get("region") || undefined,
+      service: q.get("service") || undefined,
+      limit: q.get("limit") || undefined,
+      offset: q.get("offset") || undefined,
+    }));
+  } catch (e) { handlerError(res, e); }
+}
+
+async function apiBillingExportRoute(req, res, auth, url) {
+  const q = url.searchParams;
+  try {
+    const csv = await billingExportCsv(auth.user.id, {
+      period: q.get("period") || undefined,
+      team: q.get("team") || undefined,
+      region: q.get("region") || undefined,
+      service: q.get("service") || undefined,
+    });
+    const date = new Date().toISOString().slice(0, 10);
+    res.writeHead(200, {
+      "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": `attachment; filename="carbonshift-billing-${date}.csv"`,
+      "Content-Length": Buffer.byteLength(csv),
+    });
+    res.end(csv);
+  } catch (e) { handlerError(res, e); }
+}
+
+async function apiAllocationRoute(req, res, auth) {
+  try {
+    sendJson(res, 200, await allocationSummary(auth.user.id));
+  } catch (e) { handlerError(res, e); }
+}
+
+async function apiBudgetsForecastRoute(req, res, auth) {
+  try {
+    sendJson(res, 200, await budgetsWithForecast(auth.user.id));
+  } catch (e) { handlerError(res, e); }
+}
+
+async function apiReconciliationRoute(req, res, auth, url) {
+  try {
+    sendJson(res, 200, await reconciliation(auth.user.id, url.searchParams.get("period") || undefined));
+  } catch (e) { handlerError(res, e); }
+}
+
+async function apiRecommendationsRoute(req, res, auth) {
+  try {
+    const recommendations = await listRecommendations(auth.user.id);
+    sendJson(res, 200, { recommendations });
+  } catch (e) { handlerError(res, e); }
+}
+
+async function apiRecommendationActionRoute(req, res, auth, workloadId, action) {
+  if (!(await requireRole(req, res, auth, "schedule"))) return;
+  const body = await readBody(req).catch(() => ({}));
+  try {
+    const workload = await recommendationActionHandler(auth.user.id, workloadId, action, { until: body.until });
+    await addAudit(req, auth.user, `recommendation-${action}`, workloadId, workload.name,
+      `Recommendation ${action} for "${workload.name}"${action === "accept" ? ` — scheduled in ${REGIONS[workload.scheduledWindow?.region]?.label || workload.scheduledWindow?.region || ""}` : ""}`);
+    sendJson(res, 200, { workload });
+  } catch (e) {
+    handlerError(res, e, /not found/i.test(e.message || "") ? 404 : 400);
+  }
+}
+
+async function apiBacktestRoute(req, res, auth, url) {
+  const q = url.searchParams;
+  const nights = Math.min(Math.max(Number(q.get("nights")) || 7, 1), 30);
+  try {
+    const result = await runBacktest({
+      nights,
+      region: q.get("region") || "eu-west-2",
+      durationHours: Number(q.get("durationHours")) || 3,
+      instanceType: q.get("instanceType") || "t3.medium",
+      computeUnits: Number(q.get("computeUnits")) || 1,
+    });
+    sendJson(res, 200, result);
+  } catch (e) { handlerError(res, e); }
+}
+
+// Build the anomaly-detection input from stored data only: trailing-30-day
+// daily cost from billing lines (falling back to scheduled-workload costs
+// before any CUR upload), per-dimension latest-day cost + trailing median,
+// and scheduled-window intensities vs the day's forecast-curve p75. Empty
+// input yields no anomalies — nothing is synthesised.
+async function buildAnomalyInput(userId) {
+  const [billing, workloads] = await Promise.all([readCollection("billing"), readCollection("workloads")]);
+  const lines = Object.values(billing || {}).filter((l) => l.userId === userId);
+  const mine = Object.values(workloads || {}).filter((w) => w.userId === userId);
+  const now = new Date();
+  const days = [];
+  for (let i = 29; i >= 0; i--) {
+    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - i));
+    days.push(d.toISOString().slice(0, 10));
+  }
+  const dailyMap = Object.fromEntries(days.map((d) => [d, 0]));
+  const perDimDay = { byService: {}, byTeam: {} };
+  const addDim = (group, key, day, cost) => {
+    const map = perDimDay[group];
+    map[key] = map[key] || {};
+    map[key][day] = (map[key][day] || 0) + cost;
+  };
+  for (const l of lines) {
+    const day = (l.date || "").slice(0, 10);
+    if (!Object.prototype.hasOwnProperty.call(dailyMap, day)) continue;
+    const cost = l.billedCost || 0;
+    dailyMap[day] += cost;
+    addDim("byService", l.service || "Unknown", day, cost);
+    addDim("byTeam", l.team || "Unassigned", day, cost);
+  }
+  for (const w of mine) {
+    if (!["scheduled", "completed"].includes(w.status) || !w.scheduledWindow || !w.costScheduled) continue;
+    const day = w.scheduledWindow.startISO.slice(0, 10);
+    if (!Object.prototype.hasOwnProperty.call(dailyMap, day)) continue;
+    dailyMap[day] += w.costScheduled;
+    addDim("byTeam", w.team || "Unassigned", day, w.costScheduled);
+  }
+  const dailyCost = days.map((d) => ({ date: d, cost: round2(dailyMap[d]) }));
+  const latestDay = days[days.length - 1];
+  const medianOf = (vals) => {
+    const xs = [...vals].filter((v) => v > 0).sort((a, b) => a - b);
+    if (!xs.length) return 0;
+    const m = Math.floor(xs.length / 2);
+    return xs.length % 2 ? xs[m] : (xs[m - 1] + xs[m]) / 2;
+  };
+  const dimensions = {};
+  for (const [group, map] of Object.entries(perDimDay)) {
+    dimensions[group] = Object.entries(map).map(([key, byDay]) => ({
+      key,
+      cost: round2(byDay[latestDay] || 0),
+      median: round2(medianOf(days.map((d) => byDay[d] || 0))),
+    }));
+  }
+  const windowChecks = [];
+  try {
+    const intensities = await currentIntensities();
+    const overrides = overridesFromIntensities(intensities);
+    for (const w of mine) {
+      if (!["scheduled", "completed"].includes(w.status) || !w.scheduledWindow) continue;
+      const ov = overrides[w.scheduledWindow.region];
+      if (!ov?.curve) continue;
+      const start = new Date(w.scheduledWindow.startISO);
+      const dayStart = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate()));
+      const curveVals = [];
+      for (let h = 0; h < 24; h++) {
+        const key = new Date(dayStart.getTime() + h * 3600_000).toISOString();
+        if (typeof ov.curve[key] === "number") curveVals.push(ov.curve[key]);
+      }
+      if (curveVals.length < 4) continue;
+      const sorted = [...curveVals].sort((a, b) => a - b);
+      const p75 = sorted[Math.floor(0.75 * (sorted.length - 1))];
+      const hour = new Date(start);
+      hour.setUTCMinutes(0, 0, 0);
+      const intensity = ov.curve[hour.toISOString()] ?? ov.current;
+      if (typeof intensity !== "number") continue;
+      windowChecks.push({ workloadId: w.id, workloadName: w.name, windowIntensity: intensity, dayP75: p75 });
+    }
+  } catch { /* no live data: window checks are skipped, not invented */ }
+  return { dailyCost, dimensions, windowChecks };
+}
+
+async function apiAnomaliesListRoute(req, res, auth) {
+  try {
+    sendJson(res, 200, { anomalies: await listAnomalies(auth.user.id) });
+  } catch (e) { handlerError(res, e); }
+}
+
+async function apiAnomaliesDetectRoute(req, res, auth) {
+  try {
+    const input = await buildAnomalyInput(auth.user.id);
+    const result = await detectAndStore(auth.user.id, input);
+    sendJson(res, 200, result);
+  } catch (e) { handlerError(res, e); }
+}
+
+async function apiAnomalyActionRoute(req, res, auth, id, action) {
+  // Triage acts on a finding: editors and above (the "schedule" permission
+  // is the closest matrix action for acting on operational findings).
+  if (!(await requireRole(req, res, auth, "schedule"))) return;
+  try {
+    sendJson(res, 200, { anomaly: await anomalyAction(auth.user.id, id, action) });
+  } catch (e) { handlerError(res, e); }
+}
+
+async function apiConnectionsRoute(req, res, auth) {
+  try {
+    sendJson(res, 200, await getConnections(auth.user.id));
+  } catch (e) { handlerError(res, e); }
+}
+
+async function apiConnectionsAwsRoute(req, res, auth) {
+  if (!(await requireRole(req, res, auth, "manage-connections"))) return;
+  const body = await readBody(req);
+  try {
+    const connection = await saveAwsConnection(auth.user.id, { roleArn: body.roleArn });
+    await addAudit(req, auth.user, "connection-saved", null, null,
+      `AWS connection recorded (RoleArn ${body.roleArn}) — pending verification`);
+    sendJson(res, 200, { connection });
+  } catch (e) { handlerError(res, e); }
+}
+
+async function apiMembersRoute(req, res, auth) {
+  try {
+    sendJson(res, 200, { members: await listMembers(auth.user.id) });
+  } catch (e) { handlerError(res, e); }
+}
+
+async function apiMembersInviteRoute(req, res, auth) {
+  if (!(await requireRole(req, res, auth, "manage-members"))) return;
+  const body = await readBody(req);
+  try {
+    const member = await inviteMember(auth.user.id, { email: body.email, role: body.role });
+    await addAudit(req, auth.user, "member-invited", null, null,
+      `Invited ${member.email} as ${member.role}`);
+    sendJson(res, 201, { member });
+  } catch (e) { handlerError(res, e); }
+}
+
+async function apiMembersRoleRoute(req, res, auth, email) {
+  if (!(await requireRole(req, res, auth, "manage-members"))) return;
+  const body = await readBody(req);
+  try {
+    const member = await setMemberRole(auth.user.id, decodeURIComponent(email), body.role);
+    await addAudit(req, auth.user, "member-role-changed", null, null,
+      `Role for ${member.email} changed to ${member.role}`);
+    sendJson(res, 200, { member });
+  } catch (e) { handlerError(res, e); }
+}
+
+async function apiMembersRemoveRoute(req, res, auth, email) {
+  if (!(await requireRole(req, res, auth, "manage-members"))) return;
+  try {
+    const result = await removeMember(auth.user.id, decodeURIComponent(email));
+    await addAudit(req, auth.user, "member-removed", null, null,
+      `Removed member ${result.removed}`);
+    sendJson(res, 200, result);
+  } catch (e) { handlerError(res, e); }
+}
+
+async function apiReportsListRoute(req, res, auth) {
+  const reports = await readCollection("reports");
+  const mine = Object.values(reports)
+    .filter((r) => r.userId === auth.user.id)
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  sendJson(res, 200, { reports: mine });
+}
+
+async function apiReportsCreateRoute(req, res, auth) {
+  if (!(await requireRole(req, res, auth, "export"))) return;
+  const body = await readBody(req);
+  const period = body.period && /^\d{4}-\d{2}$/.test(body.period) ? body.period : new Date().toISOString().slice(0, 7);
+  const workloads = await readCollection("workloads");
+  const mine = Object.values(workloads).filter((w) => w.userId === auth.user.id);
+  const inPeriod = mine.filter((w) => (w.scheduledWindow?.startISO || w.createdAt || "").slice(0, 7) === period);
+  const scheduled = inPeriod.filter((w) => ["scheduled", "completed"].includes(w.status));
+  const report = {
+    id: newId("rep"), userId: auth.user.id,
+    name: (body.name || "").trim() || `Monthly savings report — ${period}`,
+    kind: "monthly-savings", period, createdAt: new Date().toISOString(), status: "ready",
+    totals: {
+      moneySaved: round2(scheduled.reduce((s, w) => s + (w.moneySaved || 0), 0)),
+      co2AvoidedKg: round2(scheduled.reduce((s, w) => s + (w.co2AvoidedG || 0), 0) / 1000),
+      scheduledCount: scheduled.length,
+      workloadCount: inPeriod.length,
+    },
+    methodologyVersion: METHODOLOGY_VERSION,
+  };
+  const reports = await readCollection("reports");
+  reports[report.id] = report;
+  await writeCollection("reports", reports);
+  await addAudit(req, auth.user, "report-created", null, null, `Report "${report.name}" created (${period})`);
+  sendJson(res, 201, { report });
+}
+
+async function apiAuditExportRoute(req, res, auth) {
+  if (!(await requireRole(req, res, auth, "view-audit"))) return;
+  try {
+    const csv = await auditExportCsv(auth.user.id);
+    const date = new Date().toISOString().slice(0, 10);
+    res.writeHead(200, {
+      "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": `attachment; filename="carbonshift-audit-${date}.csv"`,
+      "Content-Length": Buffer.byteLength(csv),
+    });
+    res.end(csv);
+  } catch (e) { handlerError(res, e); }
+}
+
+// Google sign-in (M10, public): exchange a Google ID token for a Firebase
+// credential, then sign the user in exactly like the password flow. The
+// client-side button still needs a Google Cloud OAuth client (client ID),
+// which does not exist — this endpoint is ready, the button is not.
+async function apiAuthGoogle(req, res) {
+  if (rateLimitExceeded(`google:${clientIp(req)}`, 10, 15 * 60_000)) {
+    res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "900" });
+    res.end(JSON.stringify({ error: "Too many Google sign-in attempts. Try again in 15 minutes." }));
+    return;
+  }
+  const body = await readBody(req);
+  if (!body.idToken) return err(res, 400, "Google ID token is required");
+  if (!firebaseEnabled()) {
+    return err(res, 503, "Google sign-in is not configured: FIREBASE_API_KEY is not set on the server.");
+  }
+  let fbAuth;
+  try {
+    fbAuth = await googleSignIn(body.idToken);
+  } catch (e) {
+    return err(res, e.status || 401, e.message);
+  }
+  rateLimitReset(`google:${clientIp(req)}`);
+  enterFirebaseContext({ uid: fbAuth.uid, idToken: fbAuth.idToken });
+  let info = null;
+  try { info = await fbLookup(fbAuth.idToken); } catch { /* verified flag stays as stored */ }
+  try {
+    const users = await readCollection("users");
+    let user = users[fbAuth.uid];
+    const email = fbAuth.email || info?.email || "";
+    if (!user) {
+      user = {
+        id: fbAuth.uid, name: email ? email.split("@")[0] : "Google user", email,
+        defaultRegion: "ap-southeast-1", timezone: "UTC", createdAt: new Date().toISOString(),
+        seeded: false, emailVerified: Boolean(fbAuth.emailVerified ?? info?.emailVerified),
+      };
+    } else if (info) {
+      user = { ...user, emailVerified: Boolean(info.emailVerified) };
+    }
+    await writeCollection("users", { [user.id]: user });
+    const token = await createSession(user.id, fbAuth);
+    await seedIfNeeded(user.id);
+    res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": sessionCookie(token) });
+    res.end(JSON.stringify({ user: publicUser(user) }));
+  } catch {
+    return err(res, 500, "Google sign-in succeeded, but we couldn't save your session. Please try again.");
+  }
+}
+
 function csvCell(v) {
   if (v === null || v === undefined) return "";
   const s = String(v);
@@ -1014,7 +1504,7 @@ function redirect(res, location) {
 async function renderPage(req, res, pageKey, title, bodyFn, { authRequired = false } = {}) {
   const { user, unreadCount } = await pageUser(req);
   if (authRequired && !user) return redirect(res, "/login");
-  if ((pageKey === "login" || pageKey === "signup" || pageKey === "forgot-password") && user) return redirect(res, "/dashboard");
+  if ((pageKey === "login" || pageKey === "signup" || pageKey === "forgot-password") && user) return redirect(res, "/overview");
   const body = typeof bodyFn === "function" ? bodyFn() : bodyFn;
   sendHtml(res, 200, layout({ title, body, user, unreadCount, page: pageKey }));
 }
@@ -1076,26 +1566,102 @@ async function routeAuthedApi(req, res, auth, pathname, method, url) {
   if (pathname === "/api/auth/resend-verification" && method === "POST") return await apiAuthResendVerification(req, res);
   if (pathname === "/api/auth/delete-account" && method === "POST") return await apiAuthDeleteAccount(req, res);
   if (pathname === "/api/workloads" && method === "GET") return await apiWorkloadsList(req, res, auth);
-  if (pathname === "/api/workloads" && method === "POST") return await apiWorkloadsCreate(req, res, auth);
+  if (pathname === "/api/workloads" && method === "POST") {
+    if (!(await requireRole(req, res, auth, "create-workload"))) return;
+    return await apiWorkloadsCreate(req, res, auth);
+  }
   if (pathname === "/api/windows" && method === "GET") return await apiWindows(req, res, auth, url);
   if (pathname === "/api/budgets" && method === "GET") return await apiBudgetsGet(req, res, auth);
-  if (pathname === "/api/budgets" && method === "PUT") return await apiBudgetsPut(req, res, auth);
+  if (pathname === "/api/budgets" && method === "PUT") {
+    if (!(await requireRole(req, res, auth, "manage-budgets"))) return;
+    return await apiBudgetsPut(req, res, auth);
+  }
+  if (pathname === "/api/budgets/forecast" && method === "GET") return await apiBudgetsForecastRoute(req, res, auth);
   if (pathname === "/api/alerts" && method === "GET") return await apiAlertsList(req, res, auth);
   if (pathname === "/api/dashboard" && method === "GET") return await apiDashboard(req, res, auth);
-  if (pathname === "/api/export" && method === "GET") return await apiExport(req, res, auth);
-  if (pathname === "/api/export.csv" && method === "GET") return await apiExportCsv(req, res, auth);
-  if (pathname === "/api/audit" && method === "GET") return await apiAuditList(req, res, auth);
+  if (pathname === "/api/export" && method === "GET") {
+    if (!(await requireRole(req, res, auth, "export"))) return;
+    return await apiExport(req, res, auth);
+  }
+  if (pathname === "/api/export.csv" && method === "GET") {
+    if (!(await requireRole(req, res, auth, "export"))) return;
+    return await apiExportCsv(req, res, auth);
+  }
+  if (pathname === "/api/audit" && method === "GET") {
+    if (!(await requireRole(req, res, auth, "view-audit"))) return;
+    return await apiAuditList(req, res, auth);
+  }
+  if (pathname === "/api/audit/export.csv" && method === "GET") return await apiAuditExportRoute(req, res, auth);
   if (pathname === "/api/org" && method === "GET") return await apiOrgGet(req, res, auth);
   if (pathname === "/api/org" && method === "PUT") return await apiOrgPut(req, res, auth);
   if (pathname === "/api/settings/reset-sample" && method === "POST") return await apiResetSample(req, res, auth);
-  const wlMatch = pathname.match(/^\/api\/workloads\/([^/]+)(\/schedule|\/complete)?$/);
+  // Billing ingestion + allocation (M1, M4)
+  if (pathname === "/api/billing/upload" && method === "POST") return await apiBillingUploadRoute(req, res, auth);
+  if (pathname === "/api/billing/summary" && method === "GET") return await apiBillingSummaryRoute(req, res, auth, url);
+  if (pathname === "/api/billing/lines" && method === "GET") return await apiBillingLinesRoute(req, res, auth, url);
+  if (pathname === "/api/billing/export" && method === "GET") {
+    if (!(await requireRole(req, res, auth, "export"))) return;
+    return await apiBillingExportRoute(req, res, auth, url);
+  }
+  if (pathname === "/api/allocation" && method === "GET") return await apiAllocationRoute(req, res, auth);
+  // Methodology + reconciliation (M2, M3)
+  if (pathname === "/api/methodology" && method === "GET") return sendJson(res, 200, await methodologyDoc());
+  if (pathname === "/api/reconciliation" && method === "GET") return await apiReconciliationRoute(req, res, auth, url);
+  // Recommendations + backtest (M5, M6)
+  if (pathname === "/api/recommendations" && method === "GET") return await apiRecommendationsRoute(req, res, auth);
+  if (pathname === "/api/backtest" && method === "GET") return await apiBacktestRoute(req, res, auth, url);
+  // Anomalies (M8)
+  if (pathname === "/api/anomalies" && method === "GET") return await apiAnomaliesListRoute(req, res, auth);
+  if (pathname === "/api/anomalies/detect" && method === "POST") return await apiAnomaliesDetectRoute(req, res, auth);
+  // Connections + members (M9, M10)
+  if (pathname === "/api/connections" && method === "GET") return await apiConnectionsRoute(req, res, auth);
+  if (pathname === "/api/connections/aws" && method === "POST") return await apiConnectionsAwsRoute(req, res, auth);
+  if (pathname === "/api/members" && method === "GET") return await apiMembersRoute(req, res, auth);
+  if (pathname === "/api/members/invite" && method === "POST") return await apiMembersInviteRoute(req, res, auth);
+  // Reports (M11)
+  if (pathname === "/api/reports" && method === "GET") return await apiReportsListRoute(req, res, auth);
+  if (pathname === "/api/reports" && method === "POST") return await apiReportsCreateRoute(req, res, auth);
+  const wlMatch = pathname.match(/^\/api\/workloads\/([^/]+)(\/schedule|\/complete|\/record-actual)?$/);
   if (wlMatch) {
     const [, id, action] = wlMatch;
     if (!action && method === "GET") return await apiWorkloadGet(req, res, auth, id);
-    if (!action && method === "PUT") return await apiWorkloadUpdate(req, res, auth, id);
-    if (!action && method === "DELETE") return await apiWorkloadDelete(req, res, auth, id);
-    if (action === "/schedule" && method === "POST") return await apiWorkloadSchedule(req, res, auth, id);
-    if (action === "/complete" && method === "POST") return await apiWorkloadComplete(req, res, auth, id);
+    if (!action && method === "PUT") {
+      if (!(await requireRole(req, res, auth, "create-workload"))) return;
+      return await apiWorkloadUpdate(req, res, auth, id);
+    }
+    if (!action && method === "DELETE") {
+      if (!(await requireRole(req, res, auth, "create-workload"))) return;
+      return await apiWorkloadDelete(req, res, auth, id);
+    }
+    if (action === "/schedule" && method === "POST") {
+      if (!(await requireRole(req, res, auth, "schedule"))) return;
+      return await apiWorkloadSchedule(req, res, auth, id);
+    }
+    if (action === "/complete" && method === "POST") {
+      if (!(await requireRole(req, res, auth, "schedule"))) return;
+      return await apiWorkloadComplete(req, res, auth, id);
+    }
+    if (action === "/record-actual" && method === "POST") {
+      try {
+        const workload = await recordActual(auth.user.id, id);
+        return sendJson(res, 200, { workload });
+      } catch (e) {
+        return handlerError(res, e, /not found/i.test(e.message || "") ? 404 : 400);
+      }
+    }
+  }
+  const recMatch = pathname.match(/^\/api\/recommendations\/([^/]+)\/(accept|dismiss|snooze)$/);
+  if (recMatch && method === "POST") {
+    return await apiRecommendationActionRoute(req, res, auth, recMatch[1], recMatch[2]);
+  }
+  const anMatch = pathname.match(/^\/api\/anomalies\/([^/]+)\/(acknowledge|resolve)$/);
+  if (anMatch && method === "POST") {
+    return await apiAnomalyActionRoute(req, res, auth, anMatch[1], anMatch[2]);
+  }
+  const memMatch = pathname.match(/^\/api\/members\/([^/]+)\/(role|remove)$/);
+  if (memMatch && method === "POST") {
+    if (memMatch[2] === "role") return await apiMembersRoleRoute(req, res, auth, memMatch[1]);
+    return await apiMembersRemoveRoute(req, res, auth, memMatch[1]);
   }
   const alMatch = pathname.match(/^\/api\/alerts\/([^/]+)\/read$/);
   if (alMatch && method === "POST") return await apiAlertRead(req, res, auth, alMatch[1]);
@@ -1131,6 +1697,7 @@ async function handleRequest(req, res) {
       if (pathname === "/api/auth/login" && method === "POST") return await apiAuthLogin(req, res);
       if (pathname === "/api/auth/logout" && method === "POST") return await apiAuthLogout(req, res);
       if (pathname === "/api/auth/forgot-password" && method === "POST") return await apiAuthForgotPassword(req, res);
+      if (pathname === "/api/auth/google" && method === "POST") return await apiAuthGoogle(req, res);
       // Contact form is public: visitors are not signed in. (It was inside
       // the authenticated block before; logged-out submissions failed 401.)
       if (pathname === "/api/contact" && method === "POST") {
@@ -1165,9 +1732,11 @@ async function handleRequest(req, res) {
         return await routeAuthedApi(req, res, auth, pathname, method, url);
       }
 
-      // Static assets
+      // Static assets (Strata brand SVGs are served for the light-theme header).
       if (pathname === "/favicon.svg" || pathname === "/manifest.json" || pathname === "/sw.js" ||
-          pathname === "/style.css" || pathname === "/app.js" || pathname === "/logo3d.js" || pathname.startsWith("/icons/")) {
+          pathname === "/style.css" || pathname === "/app.js" || pathname === "/logo3d.js" || pathname.startsWith("/icons/") ||
+          pathname === "/logo-brand-strata-lockup-dark.svg" || pathname === "/logo-brand-strata-lockup-light.svg" ||
+          pathname === "/logo-brand-strata-mark-dark.svg" || pathname === "/logo-brand-strata-mark-light.svg") {
         return await serveStatic(req, res, pathname);
       }
 
@@ -1180,13 +1749,21 @@ async function handleRequest(req, res) {
         case "/signup": return await renderPage(req, res, "signup", "Create account", pages.signup());
         case "/login": return await renderPage(req, res, "login", "Log in", pages.login());
         case "/forgot-password": return await renderPage(req, res, "forgot-password", "Reset your password", pages.forgotPassword());
-        case "/dashboard": return await renderPage(req, res, "dashboard", "Dashboard", pages.dashboard(), { authRequired: true });
-        case "/workloads": return await renderPage(req, res, "workloads", "Workloads", pages.workloads(), { authRequired: true });
-        case "/schedule": return await renderPage(req, res, "schedule", "Schedule / Queue", pages.schedule(), { authRequired: true });
-        case "/budgets": return await renderPage(req, res, "budgets", "Budgets", pages.budgets(), { authRequired: true });
-        case "/alerts": return await renderPage(req, res, "alerts", "Alerts", pages.alerts(), { authRequired: true });
-        case "/history": return await renderPage(req, res, "history", "History", pages.history(), { authRequired: true });
+        case "/overview": return await renderPage(req, res, "overview", "Overview", pages.overview(), { authRequired: true });
+        case "/explorer": return await renderPage(req, res, "explorer", "Explorer", pages.explorer(), { authRequired: true });
+        case "/allocation": return await renderPage(req, res, "allocation", "Allocation", pages.allocation(), { authRequired: true });
+        case "/recommendations": return await renderPage(req, res, "recommendations", "Recommendations", pages.recommendations(), { authRequired: true });
+        case "/budgets": return await renderPage(req, res, "budgets", "Budgets & Alerts", pages.budgetsAlerts(), { authRequired: true });
+        case "/anomalies": return await renderPage(req, res, "anomalies", "Anomalies", pages.anomalies(), { authRequired: true });
+        case "/reports": return await renderPage(req, res, "reports", "Reports & Exports", pages.reports(), { authRequired: true });
+        case "/methodology": return await renderPage(req, res, "methodology", "Methodology", pages.methodology(), { authRequired: true });
         case "/settings": return await renderPage(req, res, "settings", "Settings", pages.settings(), { authRequired: true });
+        // Legacy IA redirects (old bookmarks keep working).
+        case "/dashboard": return redirect(res, "/overview");
+        case "/workloads": return redirect(res, "/explorer");
+        case "/schedule": return redirect(res, "/recommendations");
+        case "/alerts": return redirect(res, "/budgets");
+        case "/history": return redirect(res, "/reports");
         case "/privacy": return await renderPage(req, res, "privacy", "Privacy Policy", pages.privacy());
         case "/terms": return await renderPage(req, res, "terms", "Terms of Service", pages.terms());
         case "/contact": return await renderPage(req, res, "contact", "Contact & About", pages.contact());

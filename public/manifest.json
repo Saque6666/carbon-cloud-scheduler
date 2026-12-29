@@ -1,1 +1,29 @@
-{"background_color":"#0A0A0A","description":"Carbon- and cost-aware cloud workload scheduling.","display":"standalone","icons":[{"purpose":"any","sizes":"192x192","src":"/icons/icon-192.png","type":"image/png"},{"purpose":"any","sizes":"512x512","src":"/icons/icon-512.png","type":"image/png"},{"purpose":"maskable","sizes":"512x512","src":"/icons/icon-512.png","type":"image/png"}],"name":"CarbonShift","short_name":"CarbonShift","start_url":"/","theme_color":"#0A0A0A"}
+{
+  "background_color": "#FFFFFF",
+  "description": "Carbon- and cost-aware cloud workload scheduling.",
+  "display": "standalone",
+  "icons": [
+    {
+      "purpose": "any",
+      "sizes": "192x192",
+      "src": "/icons/icon-192.png",
+      "type": "image/png"
+    },
+    {
+      "purpose": "any",
+      "sizes": "512x512",
+      "src": "/icons/icon-512.png",
+      "type": "image/png"
+    },
+    {
+      "purpose": "maskable",
+      "sizes": "512x512",
+      "src": "/icons/icon-512.png",
+      "type": "image/png"
+    }
+  ],
+  "name": "CarbonShift",
+  "short_name": "CarbonShift",
+  "start_url": "/",
+  "theme_color": "#FFFFFF"
+}

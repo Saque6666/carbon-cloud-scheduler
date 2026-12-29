@@ -22,6 +22,12 @@
 //   users/{uid}/store/alerts     {items: {alertId: alert}}
 //   users/{uid}/store/org        {companyName, department}
 //   users/{uid}/store/audit      {items: {entryId: entry}}
+//   users/{uid}/store/billing    {items: {lineId: billingLine}} (CUR/FOCUS lines)
+//   users/{uid}/store/billingmeta {lastImportAt, lastSource, linesCount, invoiceMonth, invoiceTotalUsd, reconciledDiffUsd, reconciledAt}
+//   users/{uid}/store/anomalies  {items: {anomalyId: anomaly}}
+//   users/{uid}/store/reports    {items: {reportId: reportMeta}}
+//   users/{uid}/store/connections {aws: {status, externalId, roleArn, curDetected, lastSyncAt, note}, electricityMaps: {configured}}
+//   users/{uid}/store/members    {members: [{email, role, status, invitedAt, joinedAt}]}
 //   messages/{messageId}         {name, email, message, createdAt} (public create only)
 
 import fs from "node:fs";
@@ -30,7 +36,7 @@ import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { firebaseEnabled, fsGetDoc, fsSetDoc, fsDeleteDoc } from "./firebase.mjs";
 
-const COLLECTIONS = ["users", "workloads", "budgets", "alerts", "org", "audit", "messages", "sessions"];
+const COLLECTIONS = ["users", "workloads", "budgets", "alerts", "org", "audit", "messages", "sessions", "billing", "billingmeta", "anomalies", "reports", "connections", "members"];
 const BLOB_PREFIX = "carbonshift/";
 const BLOB_API = "https://blob.vercel-storage.com";
 
@@ -171,8 +177,8 @@ async function blobOrLocalWrite(collection, data) {
 // Map collections are stored as one document per user; the interface stays
 // "the whole collection as an object" so the rest of the server is unchanged.
 // In Firebase mode a read returns only the current user's slice.
-const MAP_DOCS = new Set(["workloads", "alerts", "audit"]);
-const SINGLE_DOCS = new Set(["budgets", "org"]);
+const MAP_DOCS = new Set(["workloads", "alerts", "audit", "billing", "anomalies", "reports"]);
+const SINGLE_DOCS = new Set(["budgets", "org", "billingmeta", "connections", "members"]);
 
 async function firebaseRead(collection) {
   const fb = firebaseContext();

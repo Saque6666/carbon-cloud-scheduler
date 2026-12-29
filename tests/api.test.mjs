@@ -358,8 +358,10 @@ test("pages render: home, login, dashboard redirects when signed out", async () 
   assert.match(home.text, /CarbonShift/);
   assert.match(home.text, /compared with running now in your default region/);
   assert.doesNotMatch(home.text, /mini project|student project|prototype/i);
-  // 3D logo markup + Green Score explainer + tour are on the home page.
-  assert.match(home.text, /data-logo3d/);
+  // Strata logo lockup + Green Score explainer + tour are on the home page
+  // (the 3D logo canvas was retired in the enterprise rebuild).
+  assert.match(home.text, /logo-brand-strata-lockup-dark\.svg/);
+  assert.doesNotMatch(home.text, /data-logo3d/);
   assert.match(home.text, /How the Green Score works/);
   assert.match(home.text, /two-minute tour/i);
   const dash = await req("/dashboard");
@@ -375,4 +377,27 @@ test("static assets serve: 3D logo script, PWA icons, manifest, service worker",
   assert.match(manifest.text, /"display":\s*"standalone"/);
   const logo = await req("/logo3d.js");
   assert.match(logo.text, /WebGL/);
+});
+
+test("RBAC regression: inviting a member must not lock the owner out of reports/exports", async () => {
+  // Regression: roleOf returned null for the account owner once the members
+  // list was non-empty (the owner is not in the list), so POST /api/reports
+  // and the audit/billing CSV exports 403'd for the owner. The signed-in
+  // user owns the account, so they keep owner access.
+  const { cookie } = await signupUser();
+  const invite = await req("/api/members/invite", {
+    method: "POST", cookie, body: { email: `teammate-${uniq()}@example.com`, role: "editor" },
+  });
+  assert.equal(invite.status, 201);
+  const report = await req("/api/reports", { method: "POST", cookie, body: { period: "2026-12" } });
+  assert.equal(report.status, 201, JSON.stringify(report.json));
+  const auditCsv = await req("/api/audit/export.csv", { cookie });
+  assert.equal(auditCsv.status, 200, auditCsv.text.slice(0, 200));
+  assert.match(auditCsv.text, /methodology version 2\.0\.0/);
+  const billingCsv = await req("/api/billing/export?period=2026-12", { cookie });
+  assert.equal(billingCsv.status, 200, billingCsv.text.slice(0, 200));
+  const selfInvite = await req("/api/members/invite", {
+    method: "POST", cookie, body: { email: (await req("/api/auth/me", { cookie })).json.user.email, role: "viewer" },
+  });
+  assert.equal(selfInvite.status, 400);
 });

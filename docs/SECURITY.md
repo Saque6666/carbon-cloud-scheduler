@@ -119,6 +119,123 @@ create/delete, budget change and organisation change is written to the
 per-account audit log with user, action, workload, detail, client IP and
 timestamp (`GET /api/audit`, History page). The newest 1000 entries are kept.
 
+### Audit-log design — and a tension, stated explicitly
+
+The log is **append-only in normal use**: entries are never edited or
+deleted through the app, and the export (`auditExportCsv` in
+`src/api-security.mjs`) emits them oldest-first with a methodology-version
+header (`METHODOLOGY_VERSION`, currently `1.0.0`) so an auditor can
+re-perform any figure from the export alone. Columns:
+`actor,action,resource,diff,ip,time`.
+
+The tension: the log is **deleted with the account itself** (account
+deletion removes the user record, workloads, budgets, alerts, organisation
+settings *and* audit entries), and only the newest 1000 entries are kept.
+That is a privacy choice — a deleted account leaves no trace — but it is
+not immutability: a truly immutable, retention-locked audit trail (WORM
+storage, SIEM forwarding to Splunk/Datadog, 7-year retention where
+required) is not implemented. Enterprise buyers who require retention
+after account deletion should treat this as a gap, not as a guarantee.
+
+## Read-only AWS onboarding (M9)
+
+Connecting a customer's AWS account is read-only first, modelled on
+CloudZero's 5-minute read-only CloudFormation onboarding and CAST AI's
+read-only → automation pattern (market research report, §2 and §6 M9).
+
+- **Template:** `aws/carbonshift-readonly.yaml` — one IAM role
+  (`CarbonShiftReadOnly`), least privilege, reviewable. Permissions only:
+  `ce:Get*`, `ce:Describe*`, `cur:Get*`, `cur:Describe*`,
+  `aws-portal:ViewBilling`, `sustainability:GetEstimatedCarbonEmissions`,
+  `ec2:Describe*`, and (only when a CUR bucket name is supplied)
+  `s3:GetObject` + `s3:ListBucket` on that one bucket. **No write
+  permission anywhere.**
+- **External ID:** the role's trust policy allows only the CarbonShift
+  account ID supplied at deploy time, and only with the account's
+  external ID (`sts:ExternalId`, a random 32-hex-character value
+  generated once per account by `newExternalId()` in
+  `src/connections.mjs`). This stops confused-deputy reuse of the role.
+- **Status honesty:** a saved RoleArn is `pending-verification`, never
+  `connected`. Verification (assume-role + Cost Explorer probe) is not
+  implemented yet — it needs a real AWS account, and none exists for this
+  project. The 5-minute flow (deploy → paste RoleArn → hourly CUR
+  detected → first recommendation within a day) is documented in
+  `aws/README.md`; the live verification step is an explicit blocker,
+  not a done item.
+- **Execution is a separate opt-in:** connecting the role authorises
+  recommendations only. Scheduling a job needs an explicit, per-job
+  approval in the app. Revoke any time by deleting the CloudFormation
+  stack or removing the connection in CarbonShift.
+
+## Roles and permissions — RBAC (M10)
+
+Five roles, one matrix (`src/rbac.mjs` — `can(role, action)`,
+`ROLE_HIERARCHY`, `assertRole(user, members, action)`; the coordinator
+enforces it at the route layer):
+
+| Action | owner | admin | editor | viewer | auditor |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| read | ✓ | ✓ | ✓ | ✓ | ✓ |
+| create-workload | ✓ | ✓ | ✓ | — | — |
+| schedule | ✓ | ✓ | ✓ | — | — |
+| manage-budgets | ✓ | ✓ | — | — | — |
+| manage-members | ✓ | ✓ | — | — | — |
+| manage-connections | ✓ | ✓ | — | — | — |
+| export | ✓ | ✓ | ✓ | ✓ | ✓ |
+| view-audit | ✓ | ✓ | ✓ | ✓ | ✓ |
+
+- **Auditor = viewer in permissions.** The role label differs so a
+  procurement / audit reviewer is visibly distinct from an internal
+  read-only user; it grants nothing extra.
+- **Admin can manage members; only the owner is protected:** the owner's
+  role cannot be changed and the owner cannot be removed
+  (`removeMember` / `setMemberRole` in `src/api-security.mjs` throw 403).
+  Ownership transfer is not implemented yet.
+- **Unknown roles and actions fail closed** (`can()` returns false).
+  A user who is not a member of a non-empty team gets 403; an account
+  with no team yet treats the requesting user as the owner (bootstrap).
+- **Known gap — no per-team scoping yet:** every member sees the whole
+  account. Per-account/per-team scoping is roadmap, not implemented.
+- **Members:** invite stores `status: "invited"` with `invitedAt`;
+  email and role are validated, duplicates rejected. There is no invite
+  email yet — the invite is recorded; delivery is a follow-up.
+
+## Google sign-in
+
+`googleSignIn(idToken)` in `src/api-security.mjs` exchanges a Google ID
+token for a Firebase credential via the Identity Toolkit
+`accounts:signInWithIdp` endpoint (same REST base as `src/firebase.mjs`).
+Without `FIREBASE_API_KEY` it throws a clear 503 instead of pretending
+to work. **Blocker:** the client-side "Sign in with Google" button still
+needs a Google Cloud OAuth client (client ID), which does not exist — the
+endpoint is ready, the button is not.
+
+## Encryption
+
+- **In transit:** TLS 1.2+ everywhere — Firebase Auth/Firestore REST
+  calls, Vercel Blob, the UK Carbon Intensity and Electricity Maps APIs,
+  and the app itself behind Vercel's TLS. The HSTS header
+  (`max-age=31536000; includeSubDomains`) is set on every response.
+- **At rest:** Firestore data is encrypted at rest by Google (AES-256);
+  the Vercel Blob store is private and encrypted at rest by Vercel. Local
+  dev files under `data/` are git-ignored and unencrypted — development
+  only, never production data.
+- **Secrets:** no secrets, keys or account IDs are in this repo. The
+  external ID is a per-account secret handled like a password (shown in
+  the app, passed as a deployment parameter, never committed).
+
+## Enterprise roadmap — explicitly not claimed
+
+| Item | Status |
+| --- | --- |
+| SAML / OIDC enterprise IdP (SSO) | **Not available.** Firebase Auth on the free tier has no SAML/OIDC enterprise IdP; it requires Google Cloud Identity Platform (paid). The Google sign-in endpoint above is social login, not enterprise SSO. |
+| SOC 2 Type II | **Roadmap, not claimed.** No audit, no report, no Type I. Do not tell a buyer CarbonShift is SOC 2 compliant. |
+| SCIM (automated user provisioning) | **Roadmap, not implemented.** Member management is manual invite/role/remove in the app. |
+| Per-team RBAC scoping | **Roadmap.** All members currently see the whole account. |
+| Audit-log immutability / SIEM forwarding / 7-year retention | **Roadmap.** See the audit-log tension above. |
+| AWS connection verification (assume-role + Cost Explorer probe) | **Blocked.** Needs a real AWS account; none exists for this project. |
+| Google OAuth client (client ID) for the sign-in button | **Blocked.** No Google Cloud OAuth client exists. |
+
 ## Known limits (stated plainly)
 
 1. **Rate limiting is per function instance.** On Vercel, concurrent

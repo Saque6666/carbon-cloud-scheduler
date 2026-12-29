@@ -240,11 +240,28 @@ export function candidateWindows(workload, { now = new Date(), overrides = {}, p
   for (const r of allowed) {
     if (!REGIONS[r]) throw new Error(`Unknown region: ${r}`);
   }
+  const strict = workload.flexibility === "strict";
+  const pinned = strict ? allowed[0] : null;
   let live = allowed.filter((r) => liveRegionIds(overrides).includes(r));
+  // M6 hard constraint: a strict workload is pinned to its region. If the
+  // pinned region has no live data, scheduling FAILS with a clear error —
+  // it never silently substitutes another region.
+  if (strict && live.length === 0) {
+    throw new Error(
+      `Strict flexibility: pinned region ${pinned} has no live carbon data right now — scheduling fails instead of substituting another region. Try again when live grid data for ${pinned} is back.`
+    );
+  }
   // A live region with no real AWS price for this instance type is skipped,
   // not fatal: the schedule still works across the regions that do have
   // real prices. The skipped regions are reported on the returned array.
+  // (Strict exception: the pinned region has no price, so there is nowhere
+  // to run — that fails instead of substituting.)
   const { priced: livePriced, unpriced } = pricedRegions(live, instanceType, priceTable);
+  if (strict && live.length > 0 && livePriced.length === 0) {
+    throw new Error(
+      `Strict flexibility: pinned region ${pinned} has no real AWS price for ${instanceType} — scheduling fails instead of substituting another region.`
+    );
+  }
   if (livePriced.length === 0) {
     // Nothing live was priced. Report the skipped regions only when there
     // were live regions to skip; with no live data at all the result is a
@@ -320,6 +337,10 @@ export function pickBestWindow(workload, opts) {
 }
 
 // Validate a workload before scheduling. Throws Error with a clear message.
+// `flexibility` (M6 hard constraint): "flexible" (default — region
+// substitution allowed) or "strict" (regionPreference is pinned; a strict
+// workload with no pinned region is invalid, because there is nothing to
+// pin it to).
 export function validateWorkload(w) {
   if (!w.name || typeof w.name !== "string" || !w.name.trim()) throw new Error("Name is required");
   if (!["backup", "batch", "report", "sync", "ml-training", "other"].includes(w.type))
@@ -333,11 +354,22 @@ export function validateWorkload(w) {
     throw new Error("Invalid instance type");
   if (w.regionPreference && w.regionPreference !== "any" && !REGIONS[w.regionPreference])
     throw new Error("Invalid region preference");
+  if (w.flexibility !== undefined && w.flexibility !== null && !["flexible", "strict"].includes(w.flexibility))
+    throw new Error('Invalid flexibility: must be "flexible" or "strict"');
+  if (w.flexibility === "strict" && (!w.regionPreference || w.regionPreference === "any"))
+    throw new Error("Strict flexibility requires a pinned regionPreference — there is no region to pin the workload to");
   if (w.class === "deferrable") {
     if (!w.deadline) throw new Error("Deadline is required for deferrable workloads");
     const d = new Date(w.deadline);
     if (Number.isNaN(d.getTime())) throw new Error("Invalid deadline");
   }
+}
+
+// Pure dry-run: runs the scheduler and returns the result without
+// persisting anything. The coordinator wires this as
+// POST /api/workloads/:id/schedule {dryRun: true}.
+export function dryRunSchedule(workload, opts = {}) {
+  return scheduleWorkload(workload, opts);
 }
 
 // Schedule a workload. Returns the scheduling result with real before/after
@@ -359,6 +391,23 @@ export function scheduleWorkload(workload, { now = new Date(), overrides = {}, d
       "Live carbon data is unavailable right now — scheduling needs live grid data, and CarbonShift never schedules on invented numbers. Try again in a few minutes."
     );
   }
+  // M6 hard constraint (strict): the pinned region must have live data and
+  // a real price, or scheduling fails here — never substitutes. This check
+  // runs before the generic paths so the error names the pinned region.
+  const strict = workload.flexibility === "strict";
+  const pinned = strict ? workload.regionPreference : null;
+  if (strict) {
+    if (!live.includes(pinned)) {
+      throw new Error(
+        `Strict flexibility: pinned region ${pinned} has no live carbon data right now — scheduling fails instead of substituting another region. Try again when live grid data for ${pinned} is back.`
+      );
+    }
+    if (!hasRealPrice(instanceType, pinned, priceTable)) {
+      throw new Error(
+        `Strict flexibility: pinned region ${pinned} has no real AWS price for ${instanceType} — scheduling fails instead of substituting another region.`
+      );
+    }
+  }
   // Regions with live data but no real price for this instance type are
   // skipped everywhere below and reported, never fatal.
   const { priced: livePriced, unpriced: unpricedRegions } = pricedRegions(live, instanceType, priceTable);
@@ -372,11 +421,11 @@ export function scheduleWorkload(workload, { now = new Date(), overrides = {}, d
   if (workload.class === "urgent") {
     // Run immediately in the priced live region with the lowest current
     // carbon intensity. Unpriced live regions are skipped, not fatal.
-    // The score is the improvement over running now in the baseline region
-    // (see scoreVsBaseline) — not a ranking against the other regions.
-    let bestRegion = livePriced[0];
+    // Strict workloads run only in their pinned region (checked above).
+    const urgentPool = strict ? [pinned] : livePriced;
+    let bestRegion = urgentPool[0];
     let bestIntensity = Infinity;
-    for (const r of livePriced) {
+    for (const r of urgentPool) {
       const i = intensityAt(r, now, overrides);
       if (i < bestIntensity) {
         bestIntensity = i;
