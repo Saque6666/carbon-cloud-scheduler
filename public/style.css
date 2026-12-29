@@ -13,6 +13,8 @@
   --gold-dark: #8a6d1f;
   --gold-soft: #faf3d9;
   --ivory: #faf7ef;
+  --ivory-deep: #f2e9d5;
+  --stone-deep: #e8e8e4;
   --muted: #5f5e58;
   --line: #ddd6c2;
   --line-2: #e9e5d8;
@@ -47,7 +49,7 @@ h1 { font-size: 1.7rem; } h2 { font-size: 1.25rem; } h3 { font-size: 1.05rem; }
 main.wrap { padding-top: 28px; padding-bottom: 64px; min-height: 60vh; }
 
 /* Public header (logged out) */
-.site-header { background: var(--paper); border-bottom: 3px solid var(--ink); position: sticky; top: 0; z-index: 50; }
+.site-header { background: var(--paper); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 50; }
 .header-inner { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-top: 10px; padding-bottom: 10px; flex-wrap: wrap; }
 .brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; }
 .brand-logo { height: 36px; width: auto; display: block; }
@@ -175,6 +177,8 @@ main.wrap { padding-top: 28px; padding-bottom: 64px; min-height: 60vh; }
 .home-section--stone { background: var(--paper-2); }
 .home-section--ivory { background: var(--ivory); }
 .home-section--gold { background: var(--gold-soft); }
+.home-section--stone-deep { background: var(--stone-deep); }
+.home-section--ivory-deep { background: var(--ivory-deep); }
 .home-section--dark { background: var(--ink); color: #f5f2ea; }
 .home-section--hero { padding-top: 24px; }
 .home-section--hero .hero-centred { padding-top: 8px; }

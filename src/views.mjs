@@ -373,7 +373,7 @@ const pageFns = {
 ${measuredExampleStrip()}
 </div></section>
 </div></section>
-<section class="home-section home-section--stone home-section--band" aria-label="Standards and data sources"><div class="wrap">
+<section class="home-section home-section--stone-deep home-section--band" aria-label="Standards and data sources"><div class="wrap">
 <section class="trust-strip" aria-label="Standards and data sources">
 <p class="trust-label">Built on open standards and live public data:</p>
 <ul class="trust-badges"><li>GHG Protocol</li><li>SCI · ISO/IEC 21031:2024</li><li>FOCUS 1.4</li><li>NESO</li><li>RTE éCO2mix</li></ul>
@@ -417,7 +417,7 @@ ${sectionFigure("/img/home-grid.webp", "Clean energy grid — golden sun, wind t
 </ul></div>
 <div class="wf-panel">${auditPanel()}</div>
 </div></div></section>
-<section id="proof" class="home-section home-section--white"><div class="wrap"><h2>Proven with named standards, not vague claims</h2>
+<section id="proof" class="home-section home-section--ivory-deep"><div class="wrap"><h2>Proven with named standards, not vague claims</h2>
 ${sectionFigure("/img/home-globe.webp", "World map with gold markers over London and Paris", "Live grid feeds in Europe — London (NESO) and Paris (RTE éCO2mix). Pricing covers 11 AWS regions; a region with no live grid data is never scheduled on invented numbers.")}
 <div class="cards-3">
 <div class="card"><h3>GHG Protocol</h3><p>Cloud emissions are reported as Scope 3, location-based (LBM) or market-based (MBM) — labelled on every figure, never mixed in one number.</p></div>
@@ -438,19 +438,19 @@ ${sectionFigure("/img/home-globe.webp", "World map with gold markers over London
 ${priceTableSection()}
 ${dayCurveFigure()}
 <p class="muted small">Carbon intensity varies through the day — it dips around midday with solar generation and peaks in the evening — so the same job can cost very different amounts of CO₂ depending on when it runs. CarbonShift reads that live, every five minutes, from the UK Carbon Intensity API for London (and from Electricity Maps for other regions when a key is configured).</p></div></section>
-<section id="score" class="home-section home-section--stone"><div class="wrap"><h2>How the Green Score works</h2>
+<section id="score" class="home-section home-section--stone-deep"><div class="wrap"><h2>How the Green Score works</h2>
 ${greenScoreDiagram()}
 <div class="explain"><h3>A secondary, explained composite — not the headline</h3>
 <p>Every candidate window gets a Green Score from 0 to 100 — <strong>${GREEN_SCORE_FORMULA}</strong>. So a score of 0 means scheduling gains nothing over running the job now, and a score of 100 would mean free and zero-carbon (the theoretical maximum — never reached in practice). The score and the savings shown next to it always agree, because they measure the same thing against the same baseline: running the job now in your default region (or, when that region has no live grid data, in the live region where running now is cheapest). Ties break to the lower cost, then the lower CO₂, then the earliest start. Every workload page shows the two components next to the score, so no number is a black box.</p>
 <p><strong>Cost</strong> = duration × compute units × the real AWS on-demand price for the instance type in that region (AWS Price List — fetch date shown in the table above). <strong>CO₂</strong> = duration × compute units × 0.4 kWh per compute-hour × the live grid carbon intensity at that hour (UK Carbon Intensity API 48-hour forecast for London; Electricity Maps elsewhere when a key is set). <strong>Before/after</strong> compares the chosen window with running the job now in your default region — or, when that region has no live data, in the live region where running now is cheapest. The full formula and the trade-offs are in <a href="/methodology">Methodology</a> and in the repo's <code>docs/ALGORITHM.md</code>.</p></div></div></section>
-<section id="tour" class="home-section home-section--ivory"><div class="wrap"><h2>Take the two-minute tour</h2>
+<section id="tour" class="home-section home-section--white"><div class="wrap"><h2>Take the two-minute tour</h2>
 ${sectionFigure("/img/home-dashboard.webp", "CarbonShift dashboard — charts, a scheduling timeline with one gold window highlighted, and stat cards", "Your first schedule, in the app — every window ranked, the saving stated before you accept it.")}
 <div class="cards-3">
 <div class="card"><h3>1 · Create an account</h3><p>Sign up in seconds — no card required. Six realistic example workflows (nightly backup, ETL batch, ML training, weekly report, log processing, data sync) are already there, labelled “Example”, ready to schedule or delete.</p></div>
 <div class="card"><h3>2 · Pick a workload</h3><p>Open any workload to see every feasible window before its deadline, ranked by Green Score — with the cheapest window, the greenest window, and the chosen window shown side by side, each with its real cost and CO₂.</p></div>
 <div class="card"><h3>3 · Schedule and verify</h3><p>Schedule it and the Overview shows the before-and-after cost and CO₂, the daily cost and carbon-avoided charts, your budget usage, and an audit entry for the decision. Everything traces to the live data source named on the page.</p></div>
 </div></div></section>
-<section id="who" class="home-section home-section--white"><div class="wrap"><h2>Who CarbonShift is for</h2>
+<section id="who" class="home-section home-section--ivory-deep"><div class="wrap"><h2>Who CarbonShift is for</h2>
 <div class="split-2"><p class="lede">Platform engineering, SRE, FinOps and sustainability teams that run deferrable cloud work at scale — nightly backups, ETL batches, reports, ML training — and want each job's cost and carbon stated plainly before it runs.</p>
 ${exampleWorkflowsFigure()}</div></div></section>
 <section id="faq" class="home-section home-section--stone"><div class="wrap"><h2>Questions, answered</h2>

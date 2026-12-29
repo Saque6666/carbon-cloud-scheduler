@@ -60,7 +60,7 @@ test("full-bleed home layout renders <main> without the .wrap constraint", () =>
 // --- Separated sections with distinct backgrounds --------------------------
 
 test("homepage is split into separate sections, each with its own background", () => {
-  for (const cls of ["home-section--white", "home-section--stone", "home-section--ivory", "home-section--gold", "home-section--dark"]) {
+  for (const cls of ["home-section--white", "home-section--stone", "home-section--stone-deep", "home-section--ivory", "home-section--ivory-deep", "home-section--gold", "home-section--dark"]) {
     assert.ok(home.includes(cls), `home page is missing the ${cls} section background`);
   }
   const ids = ["top", "how", "proof", "pricing", "score", "tour", "who", "faq", "get-started"];
@@ -71,6 +71,34 @@ test("homepage is split into separate sections, each with its own background", (
     last = i;
   }
   assert.ok(home.includes('class="home-section home-section--dark"'), "the conversion section must be the deep black band");
+});
+
+test("no two adjacent home sections share a background", () => {
+  // The pale tints (white/stone/ivory) are nearly indistinguishable on
+  // screen, so adjacency is pinned on computed background colour, not
+  // class names: every neighbouring pair must resolve to a different hex.
+  const backgrounds = {
+    white: "#ffffff",
+    stone: "#f5f5f4",
+    "stone-deep": "#e8e8e4",
+    ivory: "#faf7ef",
+    "ivory-deep": "#f2e9d5",
+    gold: "#faf3d9",
+    dark: "#1a1a1a",
+  };
+  for (const [cls, hex] of Object.entries(backgrounds)) {
+    assert.ok(css.includes(`.home-section--${cls} { background:`), `stylesheet is missing .home-section--${cls}`);
+    assert.ok(css.includes(hex) || css.includes(`--${cls}: ${hex}`) || cls === "white" || cls === "dark",
+      `background ${hex} for .home-section--${cls} must be defined in the stylesheet`);
+  }
+  const ordered = [...home.matchAll(/class="home-section home-section--([a-z-]+)/g)]
+    .map((m) => m[1])
+    .filter((cls) => cls in backgrounds);
+  assert.equal(ordered.length, 10, `home page must have 10 background sections, found ${ordered.length}: ${ordered.join(", ")}`);
+  for (let i = 1; i < ordered.length; i++) {
+    assert.notEqual(backgrounds[ordered[i]], backgrounds[ordered[i - 1]],
+      `adjacent sections ${ordered[i - 1]} and ${ordered[i]} (positions ${i} and ${i + 1}) share background ${backgrounds[ordered[i]]}`);
+  }
 });
 
 // --- Every section has a visual --------------------------------------------
@@ -185,7 +213,7 @@ test("hero type and CTAs fit 390px", () => {
 test("GET / serves the redesigned home page with its sections and images", async () => {
   const r = await get("/");
   assert.equal(r.status, 200, `GET / should be 200, got ${r.status}`);
-  for (const cls of ["home-section--white", "home-section--stone", "home-section--ivory", "home-section--gold", "home-section--dark"]) {
+  for (const cls of ["home-section--white", "home-section--stone", "home-section--stone-deep", "home-section--ivory", "home-section--ivory-deep", "home-section--gold", "home-section--dark"]) {
     assert.ok(r.text.includes(cls), `served home page is missing ${cls}`);
   }
   assert.ok(r.text.includes("/img/home-grid.webp"), "served home page must reference the grid illustration");
