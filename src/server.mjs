@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { REGIONS, INSTANCE_TYPES, scheduleWorkload, candidateWindows, validateWorkload, round2, loadPriceTable, priceTableMeta } from "./engine.mjs";
 import { getIntensities, overridesFromIntensities } from "./carbon.mjs";
-import { readCollection, writeCollection, storageKind, enterFirebaseContext, firebaseDeleteUserData } from "./store.mjs";
+import { readCollection, writeCollection, storageKind, enterFirebaseContext, runWithFirebase, firebaseDeleteUserData } from "./store.mjs";
 import {
   firebaseEnabled, fbSignUp, fbSignIn, fbLookup, fbSendVerification,
   fbChangePassword, fbDeleteAccount, fbRefreshToken, fsCreatePublicDoc,
@@ -952,8 +952,14 @@ async function pageUser(req) {
   const auth = await loadSessionUser(req);
   if (!auth) return { user: null, unreadCount: 0 };
   const { user } = auth;
-  const alerts = await readCollection("alerts");
-  const unreadCount = Object.values(alerts).filter((a) => a.userId === user.id && !a.read).length;
+  // Same AsyncLocalStorage rule as the API dispatch (see the router note):
+  // the Firebase context set inside loadSessionUser does not survive the
+  // await back here, so the alerts read runs inside runWithFirebase.
+  const readAlerts = async () => {
+    const alerts = await readCollection("alerts");
+    return Object.values(alerts).filter((a) => a.userId === user.id && !a.read).length;
+  };
+  const unreadCount = auth.fb ? await runWithFirebase(auth.fb, readAlerts) : await readAlerts();
   return { user, unreadCount };
 }
 
@@ -1017,6 +1023,42 @@ async function serveStatic(req, res, pathname) {
 }
 
 // --- Router ----------------------------------------------------------------
+// Authenticated API dispatch. Called from handleRequest inside
+// runWithFirebase(auth.fb, ...) in Firebase mode, so every Firestore call
+// below sees the user's ID token (see the note at the call site).
+async function routeAuthedApi(req, res, auth, pathname, method, url) {
+  if (pathname === "/api/auth/me" && method === "GET") return await apiAuthMe(req, res, auth);
+  if (pathname === "/api/auth/me" && method === "PUT") return await apiProfileUpdate(req, res, auth);
+  if (pathname === "/api/auth/change-password" && method === "POST") return await apiAuthChangePassword(req, res);
+  if (pathname === "/api/auth/resend-verification" && method === "POST") return await apiAuthResendVerification(req, res);
+  if (pathname === "/api/auth/delete-account" && method === "POST") return await apiAuthDeleteAccount(req, res);
+  if (pathname === "/api/workloads" && method === "GET") return await apiWorkloadsList(req, res, auth);
+  if (pathname === "/api/workloads" && method === "POST") return await apiWorkloadsCreate(req, res, auth);
+  if (pathname === "/api/windows" && method === "GET") return await apiWindows(req, res, auth, url);
+  if (pathname === "/api/budgets" && method === "GET") return await apiBudgetsGet(req, res, auth);
+  if (pathname === "/api/budgets" && method === "PUT") return await apiBudgetsPut(req, res, auth);
+  if (pathname === "/api/alerts" && method === "GET") return await apiAlertsList(req, res, auth);
+  if (pathname === "/api/dashboard" && method === "GET") return await apiDashboard(req, res, auth);
+  if (pathname === "/api/export" && method === "GET") return await apiExport(req, res, auth);
+  if (pathname === "/api/export.csv" && method === "GET") return await apiExportCsv(req, res, auth);
+  if (pathname === "/api/audit" && method === "GET") return await apiAuditList(req, res, auth);
+  if (pathname === "/api/org" && method === "GET") return await apiOrgGet(req, res, auth);
+  if (pathname === "/api/org" && method === "PUT") return await apiOrgPut(req, res, auth);
+  if (pathname === "/api/settings/reset-sample" && method === "POST") return await apiResetSample(req, res, auth);
+  const wlMatch = pathname.match(/^\/api\/workloads\/([^/]+)(\/schedule|\/complete)?$/);
+  if (wlMatch) {
+    const [, id, action] = wlMatch;
+    if (!action && method === "GET") return await apiWorkloadGet(req, res, auth, id);
+    if (!action && method === "PUT") return await apiWorkloadUpdate(req, res, auth, id);
+    if (!action && method === "DELETE") return await apiWorkloadDelete(req, res, auth, id);
+    if (action === "/schedule" && method === "POST") return await apiWorkloadSchedule(req, res, auth, id);
+    if (action === "/complete" && method === "POST") return await apiWorkloadComplete(req, res, auth, id);
+  }
+  const alMatch = pathname.match(/^\/api\/alerts\/([^/]+)\/read$/);
+  if (alMatch && method === "POST") return await apiAlertRead(req, res, auth, alMatch[1]);
+  return err(res, 404, "API route not found");
+}
+
 export function createServer() {
   // The dispatch is async; every handler call is awaited, so a rejection
   // lands in the catch below with its real message instead of escaping to
@@ -1065,40 +1107,18 @@ async function handleRequest(req, res) {
         return sendJson(res, 200, { ok: true });
       }
 
-      // Authenticated APIs
+      // Authenticated APIs. In Firebase mode the whole dispatch runs inside
+      // runWithFirebase(auth.fb, ...) so the Firestore calls see the user's
+      // ID token: AsyncLocalStorage's enterWith (used inside loadSessionUser)
+      // does NOT survive the await back to this router, so without the wrap
+      // every authenticated Firestore call failed with "Firebase context is
+      // required for this request" — the dashboard 401'd even with a valid
+      // session. In fallback mode there is no Firebase context to set.
       if (pathname.startsWith("/api/")) {
         const auth = await requireAuth(req, res);
         if (!auth) return;
-        if (pathname === "/api/auth/me" && method === "GET") return await apiAuthMe(req, res, auth);
-        if (pathname === "/api/auth/me" && method === "PUT") return await apiProfileUpdate(req, res, auth);
-        if (pathname === "/api/auth/change-password" && method === "POST") return await apiAuthChangePassword(req, res);
-        if (pathname === "/api/auth/resend-verification" && method === "POST") return await apiAuthResendVerification(req, res);
-        if (pathname === "/api/auth/delete-account" && method === "POST") return await apiAuthDeleteAccount(req, res);
-        if (pathname === "/api/workloads" && method === "GET") return await apiWorkloadsList(req, res, auth);
-        if (pathname === "/api/workloads" && method === "POST") return await apiWorkloadsCreate(req, res, auth);
-        if (pathname === "/api/windows" && method === "GET") return await apiWindows(req, res, auth, url);
-        if (pathname === "/api/budgets" && method === "GET") return await apiBudgetsGet(req, res, auth);
-        if (pathname === "/api/budgets" && method === "PUT") return await apiBudgetsPut(req, res, auth);
-        if (pathname === "/api/alerts" && method === "GET") return await apiAlertsList(req, res, auth);
-        if (pathname === "/api/dashboard" && method === "GET") return await apiDashboard(req, res, auth);
-        if (pathname === "/api/export" && method === "GET") return await apiExport(req, res, auth);
-        if (pathname === "/api/export.csv" && method === "GET") return await apiExportCsv(req, res, auth);
-        if (pathname === "/api/audit" && method === "GET") return await apiAuditList(req, res, auth);
-        if (pathname === "/api/org" && method === "GET") return await apiOrgGet(req, res, auth);
-        if (pathname === "/api/org" && method === "PUT") return await apiOrgPut(req, res, auth);
-        if (pathname === "/api/settings/reset-sample" && method === "POST") return await apiResetSample(req, res, auth);
-        const wlMatch = pathname.match(/^\/api\/workloads\/([^/]+)(\/schedule|\/complete)?$/);
-        if (wlMatch) {
-          const [, id, action] = wlMatch;
-          if (!action && method === "GET") return await apiWorkloadGet(req, res, auth, id);
-          if (!action && method === "PUT") return await apiWorkloadUpdate(req, res, auth, id);
-          if (!action && method === "DELETE") return await apiWorkloadDelete(req, res, auth, id);
-          if (action === "/schedule" && method === "POST") return await apiWorkloadSchedule(req, res, auth, id);
-          if (action === "/complete" && method === "POST") return await apiWorkloadComplete(req, res, auth, id);
-        }
-        const alMatch = pathname.match(/^\/api\/alerts\/([^/]+)\/read$/);
-        if (alMatch && method === "POST") return await apiAlertRead(req, res, auth, alMatch[1]);
-        return err(res, 404, "API route not found");
+        if (auth.fb) return await runWithFirebase(auth.fb, () => routeAuthedApi(req, res, auth, pathname, method, url));
+        return await routeAuthedApi(req, res, auth, pathname, method, url);
       }
 
       // Static assets
