@@ -1,7 +1,8 @@
 // CarbonShift auth: scrypt password hashing + HttpOnly session cookies.
-// Sessions are 30 days, stored server-side in the users collection
-// (user.sessions: { tokenHash: { createdAt, expiresAt } }) so logout and
-// delete-account invalidate them everywhere.
+// Sessions are 30 days, stored server-side in the "sessions" collection
+// ({ tokenHash: { userId, createdAt, expiresAt, ... } }) so logout and
+// delete-account invalidate them everywhere. In Firebase mode the session
+// record also carries the Firebase ID + refresh tokens (see store.mjs).
 
 import crypto from "node:crypto";
 
@@ -61,4 +62,14 @@ export function newId(prefix = "id") {
 
 export function isValidEmail(email) {
   return typeof email === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim());
+}
+
+// Enterprise password policy: at least 12 characters, with an uppercase
+// letter, a lowercase letter and a number. Returns an error string or null.
+export function validatePassword(pw) {
+  if (typeof pw !== "string" || pw.length < 12) return "Password must be at least 12 characters";
+  if (!/[A-Z]/.test(pw)) return "Password must include an uppercase letter";
+  if (!/[a-z]/.test(pw)) return "Password must include a lowercase letter";
+  if (!/[0-9]/.test(pw)) return "Password must include a number";
+  return null;
 }

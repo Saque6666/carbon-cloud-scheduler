@@ -1,29 +1,59 @@
 // CarbonShift storage layer.
-// Vercel Blob when BLOB_READ_WRITE_TOKEN is set (production), otherwise
-// local JSON files under data/ (local dev only). Same document model in both:
-// one JSON document per collection, keyed by user id where applicable.
 //
-// Blob implementation uses the Vercel Blob REST API directly (PUT/GET/HEAD
-// with the token as Bearer auth) so there is no SDK dependency. Blob keys:
-//   carbonshift/users.json, carbonshift/workloads.json,
-//   carbonshift/budgets.json, carbonshift/alerts.json
-// Reads go through the public blob URL returned at write time (stored in an
-// index file) — the store is private, so reads use the REST download endpoint
-// with the token instead.
+// Two backends, one interface (readCollection / writeCollection):
+//   - Firebase (production, when FIREBASE_API_KEY + FIREBASE_PROJECT_ID are
+//     set): Firebase Auth for credentials, Cloud Firestore for user data.
+//     The server acts with the user's own Firebase ID token, carried in a
+//     per-request context (AsyncLocalStorage), so Firestore security rules
+//     (firestore.rules) enforce per-user isolation.
+//   - Fallback (local dev, and any deployment without Firebase config):
+//     scrypt auth + Vercel Blob when BLOB_READ_WRITE_TOKEN is set, otherwise
+//     local JSON files under data/.
+//
+// Sessions live in the Blob/local store in BOTH modes, keyed by token hash:
+// { userId, createdAt, expiresAt, fbIdToken?, fbRefreshToken?, fbTokenExpiry? }.
+// That breaks the chicken-and-egg: requireAuth reads the session without a
+// Firebase token, then the session yields the Firebase tokens for Firestore.
+//
+// Firestore layout (see src/firebase.mjs + firestore.rules):
+//   users/{uid}                  profile {id,name,email,defaultRegion,createdAt,seeded,emailVerified}
+//   users/{uid}/store/workloads  {items: {workloadId: workload}}
+//   users/{uid}/store/budgets    {moneyBudgetUsd, carbonBudgetKg}
+//   users/{uid}/store/alerts     {items: {alertId: alert}}
+//   users/{uid}/store/org        {companyName, department}
+//   users/{uid}/store/audit      {items: {entryId: entry}}
+//   messages/{messageId}         {name, email, message, createdAt} (public create only)
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { firebaseEnabled, fsGetDoc, fsSetDoc, fsDeleteDoc } from "./firebase.mjs";
 
-const COLLECTIONS = ["users", "workloads", "budgets", "alerts"];
+const COLLECTIONS = ["users", "workloads", "budgets", "alerts", "org", "audit", "messages", "sessions"];
 const BLOB_PREFIX = "carbonshift/";
 const BLOB_API = "https://blob.vercel-storage.com";
+
+// Per-request Firebase context: { uid, idToken }. Set by requireAuth (and by
+// signup/login once they hold a fresh token). AsyncLocalStorage keeps it
+// request-scoped even with concurrent requests.
+const fbAls = new AsyncLocalStorage();
+export function runWithFirebase(fb, fn) {
+  return fbAls.run(fb, fn);
+}
+export function enterFirebaseContext(fb) {
+  fbAls.enterWith(fb);
+}
+export function firebaseContext() {
+  return fbAls.getStore() || null;
+}
 
 function useBlob() {
   return Boolean(process.env.BLOB_READ_WRITE_TOKEN);
 }
 
 export function storageKind() {
+  if (firebaseEnabled()) return "firestore";
   return useBlob() ? "vercel-blob" : "local";
 }
 
@@ -68,7 +98,6 @@ async function blobRequest(pathname, { method = "GET", body, headers = {} } = {}
   return res;
 }
 
-// Upload (PUT) a document; returns the blob URL.
 async function blobPut(key, data) {
   const res = await blobRequest(`/${key}`, {
     method: "PUT",
@@ -83,7 +112,6 @@ async function blobPut(key, data) {
   return json.url;
 }
 
-// Download a document by key. 404 => empty collection (not an error).
 async function blobGet(key) {
   const res = await fetch(`${BLOB_API}/${key}`, {
     headers: { Authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}` },
@@ -96,22 +124,101 @@ async function blobGet(key) {
   return res.json();
 }
 
-// --- Public API ------------------------------------------------------------
-// A collection is a plain object: { [id]: record } for users/workloads,
-// { [userId]: record } for budgets, { [id]: alert } for alerts.
-export async function readCollection(collection) {
-  if (!COLLECTIONS.includes(collection)) throw new Error(`Unknown collection: ${collection}`);
+async function blobOrLocalRead(collection) {
   if (useBlob()) return blobGet(`${BLOB_PREFIX}${collection}.json`);
   return localRead(collection);
 }
 
-export async function writeCollection(collection, data) {
-  if (!COLLECTIONS.includes(collection)) throw new Error(`Unknown collection: ${collection}`);
+async function blobOrLocalWrite(collection, data) {
   if (useBlob()) {
     await blobPut(`${BLOB_PREFIX}${collection}.json`, data);
     return;
   }
   await localWrite(collection, data);
+}
+
+// --- Firestore routing -------------------------------------------------------
+// Map collections are stored as one document per user; the interface stays
+// "the whole collection as an object" so the rest of the server is unchanged.
+// In Firebase mode a read returns only the current user's slice.
+const MAP_DOCS = new Set(["workloads", "alerts", "audit"]);
+const SINGLE_DOCS = new Set(["budgets", "org"]);
+
+async function firebaseRead(collection) {
+  const fb = firebaseContext();
+  if (!fb) throw Object.assign(new Error("Firebase context is required for this request"), { status: 401 });
+  if (collection === "users") {
+    const profile = await fsGetDoc(fb.idToken, `users/${fb.uid}`);
+    return profile ? { [fb.uid]: profile } : {};
+  }
+  if (MAP_DOCS.has(collection)) {
+    const doc = await fsGetDoc(fb.idToken, `users/${fb.uid}/store/${collection}`);
+    return (doc && doc.items) || {};
+  }
+  if (SINGLE_DOCS.has(collection)) {
+    const doc = await fsGetDoc(fb.idToken, `users/${fb.uid}/store/${collection}`);
+    return doc ? { [fb.uid]: doc } : {};
+  }
+  throw new Error(`Collection ${collection} is not stored in Firestore`);
+}
+
+async function firebaseWrite(collection, data) {
+  const fb = firebaseContext();
+  if (!fb) throw Object.assign(new Error("Firebase context is required for this request"), { status: 401 });
+  if (collection === "users") {
+    const profile = data[fb.uid];
+    if (!profile) throw new Error("Cannot write another user's profile");
+    const { passwordHash, sessions, ...safe } = profile;
+    await fsSetDoc(fb.idToken, `users/${fb.uid}`, safe);
+    return;
+  }
+  if (MAP_DOCS.has(collection)) {
+    await fsSetDoc(fb.idToken, `users/${fb.uid}/store/${collection}`, { items: data });
+    return;
+  }
+  if (SINGLE_DOCS.has(collection)) {
+    const record = data[fb.uid] || {};
+    await fsSetDoc(fb.idToken, `users/${fb.uid}/store/${collection}`, record);
+    return;
+  }
+  throw new Error(`Collection ${collection} is not stored in Firestore`);
+}
+
+// Delete every Firestore document owned by a user (account deletion).
+export async function firebaseDeleteUserData(fb) {
+  for (const name of [...MAP_DOCS, ...SINGLE_DOCS]) {
+    await fsDeleteDoc(fb.idToken, `users/${fb.uid}/store/${name}`);
+  }
+  await fsDeleteDoc(fb.idToken, `users/${fb.uid}`);
+}
+
+// --- Public API ------------------------------------------------------------
+// A collection is a plain object: { [id]: record } for users/workloads,
+// { [userId]: record } for budgets, { [id]: alert } for alerts.
+export async function readCollection(collection) {
+  if (!COLLECTIONS.includes(collection)) throw new Error(`Unknown collection: ${collection}`);
+  // Sessions are Blob/local in both modes (see header).
+  if (collection === "sessions") return blobOrLocalRead(collection);
+  // Messages are never read by the server in Firebase mode.
+  if (collection === "messages" && firebaseEnabled()) return {};
+  if (firebaseEnabled()) return firebaseRead(collection);
+  return blobOrLocalRead(collection);
+}
+
+export async function writeCollection(collection, data) {
+  if (!COLLECTIONS.includes(collection)) throw new Error(`Unknown collection: ${collection}`);
+  if (collection === "sessions") {
+    await blobOrLocalWrite(collection, data);
+    return;
+  }
+  if (collection === "messages" && firebaseEnabled()) {
+    throw new Error("Contact messages are written one at a time in Firebase mode (fsCreatePublicDoc)");
+  }
+  if (firebaseEnabled()) {
+    await firebaseWrite(collection, data);
+    return;
+  }
+  await blobOrLocalWrite(collection, data);
 }
 
 // Read-modify-write helper: fn receives the collection object and returns

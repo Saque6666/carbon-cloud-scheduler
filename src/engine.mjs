@@ -1,84 +1,109 @@
 // CarbonShift scheduling engine — pure, zero-dependency, deterministic.
-// All money/CO2 figures come from the reference pricing & carbon baselines
-// in this file (labelled "reference" in the UI) unless live data overrides
-// the intensity for a region via the carbon provider layer.
+//
+// REAL DATA ONLY:
+// - Money comes from the real AWS Price List table in ./prices.json
+//   (extracted from the public AWS Price List bulk data; source and fetch
+//   date are recorded in that file). No hand-written prices anywhere.
+// - Carbon comes ONLY from live grid data passed in as `overrides`
+//   (live UK Carbon Intensity API, or Electricity Maps when a key is set).
+//   There is no built-in reference dataset anywhere in the scheduling path:
+//   no baselines, no day-profile, no invented numbers. A region with no
+//   live data is never scheduled — scheduling refuses with a clear error.
+
+import fs from "node:fs";
 
 export const ENERGY_KWH_PER_COMPUTE_HOUR = 0.4;
 
 export const REGIONS = {
-  "ap-south-1": {
-    id: "ap-south-1",
-    name: "Mumbai",
-    label: "ap-south-1 · Mumbai",
-    pricePerHour: 0.048,
-    carbonBaseline: 620, // gCO2/kWh
-  },
-  "eu-west-1": {
-    id: "eu-west-1",
-    name: "Ireland",
-    label: "eu-west-1 · Ireland",
-    pricePerHour: 0.052,
-    carbonBaseline: 210,
-  },
-  "us-east-1": {
-    id: "us-east-1",
-    name: "N. Virginia",
-    label: "us-east-1 · N. Virginia",
-    pricePerHour: 0.046,
-    carbonBaseline: 380,
-  },
-  "eu-west-2": {
-    id: "eu-west-2",
-    name: "London",
-    label: "eu-west-2 · London",
-    pricePerHour: 0.058,
-    carbonBaseline: 190,
-  },
-  "ap-southeast-1": {
-    id: "ap-southeast-1",
-    name: "Singapore",
-    label: "ap-southeast-1 · Singapore",
-    pricePerHour: 0.055,
-    carbonBaseline: 430,
-  },
+  "ap-south-1": { id: "ap-south-1", name: "Mumbai", label: "ap-south-1 · Mumbai" },
+  "eu-west-1": { id: "eu-west-1", name: "Ireland", label: "eu-west-1 · Ireland" },
+  "us-east-1": { id: "us-east-1", name: "N. Virginia", label: "us-east-1 · N. Virginia" },
+  "eu-west-2": { id: "eu-west-2", name: "London", label: "eu-west-2 · London" },
+  "ap-southeast-1": { id: "ap-southeast-1", name: "Singapore", label: "ap-southeast-1 · Singapore" },
+  "us-west-1": { id: "us-west-1", name: "N. California", label: "us-west-1 · N. California" },
+  "us-west-2": { id: "us-west-2", name: "Oregon", label: "us-west-2 · Oregon" },
+  "eu-central-1": { id: "eu-central-1", name: "Frankfurt", label: "eu-central-1 · Frankfurt" },
+  "ap-northeast-1": { id: "ap-northeast-1", name: "Tokyo", label: "ap-northeast-1 · Tokyo" },
+  "ap-southeast-2": { id: "ap-southeast-2", name: "Sydney", label: "ap-southeast-2 · Sydney" },
+  "eu-west-3": { id: "eu-west-3", name: "Paris", label: "eu-west-3 · Paris" },
 };
 
 export const REGION_IDS = Object.keys(REGIONS);
 
-// Deterministic hourly day-profile multiplier for carbon intensity.
-// Solar dips intensity around midday, evening peak raises it.
-// hour: UTC hour 0-23. Returns a multiplier in [0.80, 1.25].
-// 00-05: 0.90, 06-08: 1.05, 09-11: 0.95, 12-15: 0.80 (solar dip),
-// 16-18: 1.00, 19-21: 1.25 (evening peak), 22-23: 1.05.
-export function dayProfileMultiplier(hour) {
-  const h = ((hour % 24) + 24) % 24;
-  if (h >= 12 && h <= 15) return 0.8;
-  if (h >= 19 && h <= 21) return 1.25;
-  if (h >= 6 && h <= 8) return 1.05;
-  if (h >= 22 || h <= 5) return h <= 5 ? 0.9 : 1.05;
-  if (h >= 9 && h <= 11) return 0.95;
-  return 1.0; // 16-18
+export const INSTANCE_TYPES = ["t3.small", "t3.medium", "c5.large", "m5.large", "r5.large", "g4dn.xlarge"];
+
+// --- Real AWS price table (src/prices.json) --------------------------------
+let PRICE_TABLE = null;
+
+// Test seam: inject a price table (tests use an explicit table so they never
+// depend on the extracted file). Production always uses the extracted file.
+export function setPriceTable(table) {
+  PRICE_TABLE = table;
 }
 
-// The profile actually used by the engine. Kept as the explicit table so
-// tests and the UI can reproduce it exactly.
-export const profileMultiplier = dayProfileMultiplier;
+export function loadPriceTable() {
+  if (PRICE_TABLE) return PRICE_TABLE;
+  try {
+    PRICE_TABLE = JSON.parse(fs.readFileSync(new URL("./prices.json", import.meta.url), "utf8"));
+  } catch {
+    throw new Error(
+      "Real AWS price table missing (src/prices.json) — extract it from the public AWS Price List bulk data"
+    );
+  }
+  return PRICE_TABLE;
+}
 
-// Carbon intensity (gCO2/kWh) for a region at a given Date.
-// `overrides` is an optional map regionId -> {intensity, source} from the
-// live carbon provider; when present it replaces the reference value.
+export function priceTableMeta(priceTable) {
+  const t = priceTable || loadPriceTable();
+  return { source: t.source, fetchedAt: t.fetchedAt };
+}
+
+// USD per hour for one instance of `instanceType` in `regionId`, from the
+// real AWS Price List table. Throws when no real price exists — never falls
+// back to an invented number.
+export function pricePerHour(instanceType, regionId, priceTable) {
+  const t = priceTable || loadPriceTable();
+  const p = t?.prices?.[instanceType]?.[regionId];
+  if (typeof p !== "number") {
+    throw new Error(`No real AWS price for ${instanceType} in ${regionId}`);
+  }
+  return p;
+}
+
+// Carbon intensity (gCO2/kWh) for a region at a given Date, from live data
+// only. `overrides` maps regionId -> { source, fetchedAt, current, curve }
+// where `curve` maps hour-start ISO strings to live forecast intensities
+// (UK 48-hour forecast) and `current` is the latest live reading.
+// Throws when the region has no live data — never invents a value.
 export function intensityAt(regionId, date, overrides = {}) {
   const region = REGIONS[regionId];
   if (!region) throw new Error(`Unknown region: ${regionId}`);
   const ov = overrides[regionId];
-  if (ov && typeof ov.intensity === "number") return ov.intensity;
-  return region.carbonBaseline * profileMultiplier(date.getUTCHours());
+  if (!ov) throw new Error(`Live carbon data unavailable for ${regionId}`);
+  if (ov.curve) {
+    const hour = new Date(date);
+    hour.setUTCMinutes(0, 0, 0);
+    const v = ov.curve[hour.toISOString()];
+    if (typeof v === "number") return v;
+  }
+  if (typeof ov.current === "number") return ov.current;
+  throw new Error(`Live carbon data unavailable for ${regionId}`);
 }
 
-export function costOfRun(regionId, durationHours, computeUnits = 1) {
+// Regions that have live carbon data right now.
+export function liveRegionIds(overrides = {}) {
+  return REGION_IDS.filter((r) => {
+    const ov = overrides[r];
+    if (!ov) return false;
+    if (typeof ov.current === "number") return true;
+    return ov.curve && Object.keys(ov.curve).length > 0;
+  });
+}
+
+export function costOfRun(regionId, durationHours, computeUnits = 1, instanceType = "t3.medium", priceTable) {
   const region = REGIONS[regionId];
   if (!region) throw new Error(`Unknown region: ${regionId}`);
-  return round2(durationHours * computeUnits * region.pricePerHour);
+  return round2(durationHours * computeUnits * pricePerHour(instanceType, regionId, priceTable));
 }
 
 export function co2OfRun(regionId, durationHours, date, computeUnits = 1, overrides = {}) {
@@ -112,11 +137,14 @@ export function greenScore(cost, co2, minCost, maxCost, minCo2, maxCo2) {
 
 // Candidate windows for a deferrable workload: every hour start from `now`
 // (rounded up to the next hour) until deadline - duration, across allowed
-// regions. Each candidate carries cost, CO2 and its Green Score.
-export function candidateWindows(workload, { now = new Date(), overrides = {} } = {}) {
+// regions THAT HAVE LIVE CARBON DATA. Regions without live data are excluded
+// entirely — they are never scored on invented numbers.
+// Each candidate carries cost, CO2 and its Green Score.
+export function candidateWindows(workload, { now = new Date(), overrides = {}, priceTable } = {}) {
   const duration = workload.durationHours;
   const deadline = new Date(workload.deadline);
   if (Number.isNaN(deadline.getTime())) throw new Error("Invalid deadline");
+  const instanceType = workload.instanceType || "t3.medium";
   const allowed =
     workload.regionPreference && workload.regionPreference !== "any"
       ? [workload.regionPreference]
@@ -124,19 +152,21 @@ export function candidateWindows(workload, { now = new Date(), overrides = {} } 
   for (const r of allowed) {
     if (!REGIONS[r]) throw new Error(`Unknown region: ${r}`);
   }
+  const live = allowed.filter((r) => liveRegionIds(overrides).includes(r));
+  if (live.length === 0) return [];
   const start = new Date(now);
   start.setUTCMinutes(0, 0, 0);
   if (start < now) start.setUTCHours(start.getUTCHours() + 1);
 
   const candidates = [];
   for (let t = new Date(start); t.getTime() + duration * 3600_000 <= deadline.getTime(); t.setUTCHours(t.getUTCHours() + 1)) {
-    for (const regionId of allowed) {
+    for (const regionId of live) {
       const end = new Date(t.getTime() + duration * 3600_000);
       candidates.push({
         region: regionId,
         startISO: t.toISOString(),
         endISO: end.toISOString(),
-        cost: costOfRun(regionId, duration, workload.computeUnits || 1),
+        cost: costOfRun(regionId, duration, workload.computeUnits || 1, instanceType, priceTable),
         co2G: co2OfRun(regionId, duration, t, workload.computeUnits || 1, overrides),
       });
     }
@@ -180,6 +210,8 @@ export function validateWorkload(w) {
     throw new Error("Duration must be between 0 and 72 hours");
   if (!Number.isFinite(w.computeUnits) || w.computeUnits < 1 || w.computeUnits > 64)
     throw new Error("Compute units must be between 1 and 64");
+  if (w.instanceType && !INSTANCE_TYPES.includes(w.instanceType))
+    throw new Error("Invalid instance type");
   if (w.regionPreference && w.regionPreference !== "any" && !REGIONS[w.regionPreference])
     throw new Error("Invalid region preference");
   if (w.class === "deferrable") {
@@ -190,43 +222,49 @@ export function validateWorkload(w) {
 }
 
 // Schedule a workload. Returns the scheduling result with real before/after
-// numbers. `now` is injectable for tests. `defaultRegion` is the user's
-// default region used for the "run now" baseline — the before/after numbers
-// are always compared with running now in your default region.
-// Default region is ap-southeast-1 (Singapore): it is both expensive and
-// carbon-intensive, so a deferrable job moved to a greener window saves
-// BOTH money and CO2 (verified for every seeded sample workload at every
-// hour of the day). A cheapest-region default would show $0.00 money saved;
-// a cleanest-region default would show 0 g CO2 avoided.
-export function scheduleWorkload(workload, { now = new Date(), overrides = {}, defaultRegion = "ap-southeast-1" } = {}) {
+// numbers, all computed from the real AWS price table and live carbon data.
+// `now` is injectable for tests. `defaultRegion` is the user's default
+// region used for the "run now" baseline — the before/after numbers are
+// always compared with running now in your default region (when it has live
+// carbon data; otherwise the scheduled region itself is the baseline, and
+// `baselineRegion` says so).
+export function scheduleWorkload(workload, { now = new Date(), overrides = {}, defaultRegion = "eu-west-2", priceTable } = {}) {
   validateWorkload(workload);
   const units = workload.computeUnits || 1;
   const duration = workload.durationHours;
+  const instanceType = workload.instanceType || "t3.medium";
+  const live = liveRegionIds(overrides);
+  if (live.length === 0) {
+    throw new Error(
+      "Live carbon data is unavailable right now — scheduling needs live grid data, and CarbonShift never schedules on invented numbers. Try again in a few minutes."
+    );
+  }
+  // Baseline region for the before/after comparison: the default region when
+  // it has live data, otherwise the region the job is scheduled in.
+  const baselineRegion = live.includes(defaultRegion) ? defaultRegion : null;
 
   if (workload.class === "urgent") {
-    // Run immediately in the region with the lowest current carbon intensity.
-    // Score components are computed against all regions right now, so the
-    // trade-off is visible: carbonScore is 100 (lowest carbon), costScore
-    // shows what that choice costs.
-    let bestRegion = REGION_IDS[0];
+    // Run immediately in the live region with the lowest current carbon intensity.
+    let bestRegion = live[0];
     let bestIntensity = Infinity;
     const costsNow = {};
     const co2NowByRegion = {};
-    for (const r of REGION_IDS) {
+    for (const r of live) {
       const i = intensityAt(r, now, overrides);
       if (i < bestIntensity) {
         bestIntensity = i;
         bestRegion = r;
       }
-      costsNow[r] = costOfRun(r, duration, units);
+      costsNow[r] = costOfRun(r, duration, units, instanceType, priceTable);
       co2NowByRegion[r] = co2OfRun(r, duration, now, units, overrides);
     }
     const start = new Date(now);
     const end = new Date(now.getTime() + duration * 3600_000);
-    const cost = costOfRun(bestRegion, duration, units);
+    const cost = costOfRun(bestRegion, duration, units, instanceType, priceTable);
     const co2 = co2OfRun(bestRegion, duration, start, units, overrides);
-    const costNow = costOfRun(defaultRegion, duration, units);
-    const co2Now = co2OfRun(defaultRegion, duration, start, units, overrides);
+    const base = baselineRegion || bestRegion;
+    const costNow = costOfRun(base, duration, units, instanceType, priceTable);
+    const co2Now = co2OfRun(base, duration, start, units, overrides);
     const scores = scoreComponents(
       cost, co2,
       Math.min(...Object.values(costsNow)), Math.max(...Object.values(costsNow)),
@@ -235,6 +273,7 @@ export function scheduleWorkload(workload, { now = new Date(), overrides = {}, d
     return {
       mode: "urgent",
       region: bestRegion,
+      baselineRegion: base,
       startISO: start.toISOString(),
       endISO: end.toISOString(),
       greenScore: scores.greenScore,
@@ -256,13 +295,19 @@ export function scheduleWorkload(workload, { now = new Date(), overrides = {}, d
       `Deadline is too soon: the workload needs ${duration} hour(s) but the deadline is before now + ${duration} hour(s). Pick a later deadline or shorten the duration.`
     );
   }
-  const best = pickBestWindow(workload, { now, overrides });
-  if (!best) throw new Error("No feasible scheduling window before the deadline");
-  const costNow = costOfRun(defaultRegion, duration, units);
-  const co2Now = co2OfRun(defaultRegion, duration, now, units, overrides);
+  const best = pickBestWindow(workload, { now, overrides, priceTable });
+  if (!best) {
+    throw new Error(
+      "No feasible scheduling window before the deadline: the regions you allow have no live carbon data right now. Widen the region preference or try again when live grid data is back."
+    );
+  }
+  const base = baselineRegion || best.region;
+  const costNow = costOfRun(base, duration, units, instanceType, priceTable);
+  const co2Now = co2OfRun(base, duration, now, units, overrides);
   return {
     mode: "deferrable",
     region: best.region,
+    baselineRegion: base,
     startISO: best.startISO,
     endISO: best.endISO,
     greenScore: best.greenScore,

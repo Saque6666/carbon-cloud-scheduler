@@ -1,34 +1,103 @@
 // CarbonShift engine unit tests — node:test + node:assert only.
+// Live-data semantics are tested with explicit fixtures that SIMULATE live
+// API responses (a UK forecast curve + flat live readings). These fixture
+// numbers are test data only — the production app never uses them; its
+// prices come from src/prices.json and its carbon from the live APIs.
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  REGIONS, profileMultiplier, intensityAt, costOfRun, co2OfRun,
+  REGIONS, intensityAt, liveRegionIds, costOfRun, co2OfRun,
   greenScore, scoreComponents, candidateWindows, pickBestWindow,
-  validateWorkload, scheduleWorkload,
+  validateWorkload, scheduleWorkload, setPriceTable, pricePerHour,
 } from "../src/engine.mjs";
-import { sampleWorkloads } from "../src/seed.mjs";
+import { exampleWorkflows } from "../src/seed.mjs";
 
-const NOW = new Date("2027-01-05T19:00:00Z"); // evening peak (multiplier 1.25)
+// Test price table (fixture only): round numbers so expectations are exact.
+const TEST_PRICES = {
+  source: "test-fixture",
+  fetchedAt: "2027-01-01T00:00:00.000Z",
+  instanceTypes: {
+    "t3.small": { vcpus: 2, memoryGiB: 2 },
+    "t3.medium": { vcpus: 2, memoryGiB: 4 },
+    "c5.large": { vcpus: 2, memoryGiB: 4 },
+    "m5.large": { vcpus: 2, memoryGiB: 8 },
+    "r5.large": { vcpus: 2, memoryGiB: 16 },
+    "g4dn.xlarge": { vcpus: 4, memoryGiB: 16 },
+  },
+  prices: {
+    "t3.small": { "ap-south-1": 0.05, "eu-west-1": 0.05, "us-east-1": 0.04, "eu-west-2": 0.05, "ap-southeast-1": 0.06 },
+    "t3.medium": { "ap-south-1": 0.10, "eu-west-1": 0.10, "us-east-1": 0.05, "eu-west-2": 0.10, "ap-southeast-1": 0.12 },
+    "c5.large": { "ap-south-1": 0.08, "eu-west-1": 0.08, "us-east-1": 0.06, "eu-west-2": 0.08, "ap-southeast-1": 0.10 },
+    "m5.large": { "ap-south-1": 0.11, "eu-west-1": 0.11, "us-east-1": 0.08, "eu-west-2": 0.11, "ap-southeast-1": 0.13 },
+    "r5.large": { "ap-south-1": 0.13, "eu-west-1": 0.13, "us-east-1": 0.10, "eu-west-2": 0.13, "ap-southeast-1": 0.15 },
+    "g4dn.xlarge": { "ap-south-1": 0.50, "eu-west-1": 0.50, "us-east-1": 0.40, "eu-west-2": 0.50, "ap-southeast-1": 0.60 },
+  },
+};
+setPriceTable(TEST_PRICES);
+
+// Simulated live UK 48h forecast curve for eu-west-2: midday dip 100,
+// evening peak 400, morning 300, otherwise 250. Covers Jan 5-8 2027.
+function ukCurve() {
+  const curve = {};
+  const start = new Date("2027-01-05T00:00:00Z");
+  for (let h = 0; h < 72; h++) {
+    const d = new Date(start.getTime() + h * 3600_000);
+    const hh = d.getUTCHours();
+    curve[d.toISOString()] = hh >= 12 && hh <= 15 ? 100 : hh >= 19 && hh <= 21 ? 400 : hh >= 6 && hh <= 8 ? 300 : 250;
+  }
+  return curve;
+}
+
+const FULL_OVERRIDES = {
+  "eu-west-2": { source: "live-uk", fetchedAt: "2027-01-05T00:00:00Z", current: 400, curve: ukCurve() },
+  "us-east-1": { source: "live-electricitymaps", fetchedAt: "2027-01-05T00:00:00Z", current: 380 },
+  "ap-southeast-1": { source: "live-electricitymaps", fetchedAt: "2027-01-05T00:00:00Z", current: 430 },
+  "eu-west-1": { source: "live-electricitymaps", fetchedAt: "2027-01-05T00:00:00Z", current: 210 },
+  "ap-south-1": { source: "live-electricitymaps", fetchedAt: "2027-01-05T00:00:00Z", current: 620 },
+};
+
+// Partial live data: only London, N. Virginia and Singapore live.
+const PARTIAL_OVERRIDES = {
+  "eu-west-2": FULL_OVERRIDES["eu-west-2"],
+  "us-east-1": FULL_OVERRIDES["us-east-1"],
+  "ap-southeast-1": FULL_OVERRIDES["ap-southeast-1"],
+};
+
+const NOW = new Date("2027-01-05T19:00:00Z"); // evening peak in the UK curve
 
 function deferrable(over = {}) {
   return {
     name: "Nightly database backup", type: "backup", class: "deferrable",
     durationHours: 3, deadline: new Date("2027-01-06T19:00:00Z").toISOString(),
-    computeUnits: 1, regionPreference: "any", ...over,
+    computeUnits: 1, instanceType: "t3.medium", regionPreference: "any", ...over,
   };
 }
 
-test("day profile: midday solar dip is lower than evening peak", () => {
-  assert.equal(profileMultiplier(13), 0.8);
-  assert.equal(profileMultiplier(20), 1.25);
-  assert.ok(profileMultiplier(13) < profileMultiplier(20));
+test("price table: real-table shape, unknown instance/region throws — never invented", () => {
+  assert.equal(pricePerHour("t3.medium", "us-east-1"), 0.05);
+  assert.equal(pricePerHour("g4dn.xlarge", "ap-southeast-1"), 0.6);
+  assert.throws(() => pricePerHour("p4d.24xlarge", "us-east-1"), /No real AWS price/);
+  assert.throws(() => pricePerHour("t3.medium", "xx-nowhere-1"), /No real AWS price/);
+  assert.equal(costOfRun("us-east-1", 3, 1, "t3.medium"), 0.15); // 3h x $0.05
+  assert.equal(costOfRun("eu-west-2", 2, 2, "c5.large"), 0.32); // 2h x 2 units x $0.08
 });
 
-test("cost and CO2 formulas match the reference data", () => {
-  assert.equal(costOfRun("us-east-1", 3), 0.14); // 3h x $0.046 = $0.138 -> $0.14
-  assert.equal(costOfRun("eu-west-2", 2), 0.12); // 2h x $0.058 = $0.116 -> $0.12
-  // 2h in London at midday: 2 x 0.4 kWh x (190 x 0.8) = 121.6 g
-  assert.equal(co2OfRun("eu-west-2", 2, new Date("2027-01-05T13:00:00Z")), 121.6);
+test("live carbon: curve lookup by hour, flat current fallback, unavailable throws", () => {
+  assert.equal(intensityAt("eu-west-2", new Date("2027-01-06T13:00:00Z"), FULL_OVERRIDES), 100); // midday dip
+  assert.equal(intensityAt("eu-west-2", new Date("2027-01-05T20:00:00Z"), FULL_OVERRIDES), 400); // evening peak
+  assert.equal(intensityAt("us-east-1", new Date("2027-01-05T20:00:00Z"), FULL_OVERRIDES), 380); // flat live reading
+  assert.throws(() => intensityAt("ap-south-1", NOW, PARTIAL_OVERRIDES), /Live carbon data unavailable/);
+  assert.throws(() => intensityAt("eu-west-1", NOW, {}), /Live carbon data unavailable/);
+  assert.deepEqual(liveRegionIds(PARTIAL_OVERRIDES).sort(), ["ap-southeast-1", "eu-west-2", "us-east-1"]);
+  assert.deepEqual(liveRegionIds({}), []);
+});
+
+test("CO2 formula uses the live intensity at the window start hour", () => {
+  // 2h in London at midday: 2 x 0.4 kWh x 100 = 80 g
+  assert.equal(co2OfRun("eu-west-2", 2, new Date("2027-01-06T13:00:00Z"), 1, FULL_OVERRIDES), 80);
+  // 2h in London in the evening: 2 x 0.4 x 400 = 320 g
+  assert.equal(co2OfRun("eu-west-2", 2, new Date("2027-01-05T20:00:00Z"), 1, FULL_OVERRIDES), 320);
 });
 
 test("Green Score math: best on both axes scores 100, worst scores 0", () => {
@@ -38,7 +107,6 @@ test("Green Score math: best on both axes scores 100, worst scores 0", () => {
 });
 
 test("Green Score edge case: all costs equal still scores the carbon axis (costScore = 1)", () => {
-  // All candidates cost the same: costScore must be 1, not NaN / 0.
   const s = scoreComponents(0.2, 200, 0.2, 0.2, 100, 500);
   assert.equal(s.costScore, 100);
   assert.equal(s.carbonScore, 75); // 1 - (200-100)/(500-100) = 0.75
@@ -50,25 +118,27 @@ test("Green Score edge case: all costs equal still scores the carbon axis (costS
   assert.equal(s2.greenScore, 100);
 });
 
-test("score components are exposed separately on every candidate window", () => {
-  const wins = candidateWindows(deferrable(), { now: NOW });
+test("candidate windows exclude regions with no live data", () => {
+  const wins = candidateWindows(deferrable(), { now: NOW, overrides: PARTIAL_OVERRIDES });
   assert.ok(wins.length > 0);
+  assert.ok(wins.every((w) => ["eu-west-2", "us-east-1", "ap-southeast-1"].includes(w.region)));
+  assert.ok(!wins.some((w) => ["ap-south-1", "eu-west-1"].includes(w.region)));
   for (const w of wins) {
     assert.ok(Number.isInteger(w.costScore) && w.costScore >= 0 && w.costScore <= 100);
     assert.ok(Number.isInteger(w.carbonScore) && w.carbonScore >= 0 && w.carbonScore <= 100);
-    // Green Score is the 50/50 blend of the two components (within rounding).
     assert.ok(Math.abs(w.greenScore - Math.round(0.5 * w.costScore + 0.5 * w.carbonScore)) <= 1);
   }
+  // No live data at all -> no candidates at all.
+  assert.deepEqual(candidateWindows(deferrable(), { now: NOW, overrides: {} }), []);
 });
 
 test("window selection picks the greenest window, tie-broken by lower cost then earlier start", () => {
-  const wins = candidateWindows(deferrable(), { now: NOW });
-  const best = pickBestWindow(deferrable(), { now: NOW });
+  const wins = candidateWindows(deferrable(), { now: NOW, overrides: FULL_OVERRIDES });
+  const best = pickBestWindow(deferrable(), { now: NOW, overrides: FULL_OVERRIDES });
   assert.equal(best.startISO, wins[0].startISO);
   assert.equal(best.region, wins[0].region);
   const maxScore = Math.max(...wins.map((w) => w.greenScore));
   assert.equal(best.greenScore, maxScore);
-  // Among windows with the top score, the best must have the lowest cost.
   const top = wins.filter((w) => w.greenScore === maxScore);
   const minCost = Math.min(...top.map((w) => w.cost));
   assert.equal(best.cost, minCost);
@@ -76,7 +146,7 @@ test("window selection picks the greenest window, tie-broken by lower cost then 
 
 test("deadline rejection: deferrable workload whose deadline is before now + duration", () => {
   assert.throws(
-    () => scheduleWorkload(deferrable({ deadline: new Date("2027-01-05T21:00:00Z").toISOString() }), { now: NOW, defaultRegion: "ap-southeast-1" }),
+    () => scheduleWorkload(deferrable({ deadline: new Date("2027-01-05T21:00:00Z").toISOString() }), { now: NOW, overrides: FULL_OVERRIDES, defaultRegion: "ap-southeast-1" }),
     /Deadline is too soon/
   );
   assert.throws(
@@ -85,41 +155,74 @@ test("deadline rejection: deferrable workload whose deadline is before now + dur
   );
 });
 
-test("urgent workloads run immediately in the lowest-carbon region", () => {
-  const urgent = { name: "Incident report", type: "report", class: "urgent", durationHours: 1, computeUnits: 1, regionPreference: "any" };
-  const result = scheduleWorkload(urgent, { now: NOW, defaultRegion: "ap-southeast-1" });
-  assert.equal(result.mode, "urgent");
-  assert.equal(result.region, "eu-west-2"); // London has the lowest baseline (190)
-  assert.equal(result.startISO, NOW.toISOString());
-  assert.equal(result.carbonScore, 100); // lowest carbon of all regions right now
-  assert.ok(result.co2AvoidedG > 0);
+test("scheduling with no live data at all refuses instead of inventing numbers", () => {
+  assert.throws(
+    () => scheduleWorkload(deferrable(), { now: NOW, overrides: {}, defaultRegion: "ap-southeast-1" }),
+    /Live carbon data is unavailable/
+  );
+  const urgent = { name: "Incident report", type: "report", class: "urgent", durationHours: 1, computeUnits: 1, instanceType: "t3.medium", regionPreference: "any" };
+  assert.throws(
+    () => scheduleWorkload(urgent, { now: NOW, overrides: {}, defaultRegion: "ap-southeast-1" }),
+    /Live carbon data is unavailable/
+  );
 });
 
-test("before/after: a deferrable job moved off-peak saves BOTH money and CO2 (Singapore default region)", () => {
-  const result = scheduleWorkload(deferrable(), { now: NOW, defaultRegion: "ap-southeast-1" });
-  // Verified concrete numbers for this exact input:
+test("urgent workloads run immediately in the lowest-carbon LIVE region", () => {
+  const urgent = { name: "Incident report", type: "report", class: "urgent", durationHours: 1, computeUnits: 1, instanceType: "t3.medium", regionPreference: "any" };
+  const result = scheduleWorkload(urgent, { now: NOW, overrides: FULL_OVERRIDES, defaultRegion: "ap-southeast-1" });
+  assert.equal(result.mode, "urgent");
+  assert.equal(result.region, "eu-west-1"); // Ireland 210 is the lowest live reading
+  assert.equal(result.startISO, NOW.toISOString());
+  assert.equal(result.carbonScore, 100); // lowest carbon of all live regions right now
+  assert.equal(result.costNow, 0.12); // 1h x $0.12 (Singapore default)
+  assert.equal(result.co2NowG, 172); // 1 x 0.4 x 430
+  assert.equal(result.costScheduled, 0.1);
+  assert.equal(result.co2ScheduledG, 84); // 1 x 0.4 x 210
+  assert.equal(result.moneySaved, 0.02);
+  assert.equal(result.co2AvoidedG, 88);
+});
+
+test("before/after: a deferrable job moved to the best live window saves BOTH money and CO2 (Singapore default)", () => {
+  const result = scheduleWorkload(deferrable(), { now: NOW, overrides: FULL_OVERRIDES, defaultRegion: "ap-southeast-1" });
+  // Cheapest live region (us-east-1, $0.05) wins the 50/50 blend at the earliest hour.
   assert.equal(result.region, "us-east-1");
-  assert.equal(result.startISO, "2027-01-06T12:00:00.000Z");
-  assert.equal(result.endISO, "2027-01-06T15:00:00.000Z");
-  assert.equal(result.costNow, 0.17);
-  assert.equal(result.co2NowG, 645);
-  assert.equal(result.costScheduled, 0.14);
-  assert.equal(result.co2ScheduledG, 364.8);
-  assert.equal(result.moneySaved, 0.03);
-  assert.equal(result.co2AvoidedG, 280.2);
-  assert.equal(result.greenScore, 88);
+  assert.equal(result.startISO, "2027-01-05T19:00:00.000Z");
+  assert.equal(result.endISO, "2027-01-05T22:00:00.000Z");
+  assert.equal(result.costNow, 0.36); // 3h x $0.12
+  assert.equal(result.co2NowG, 516); // 3 x 0.4 x 430
+  assert.equal(result.costScheduled, 0.15); // 3h x $0.05
+  assert.equal(result.co2ScheduledG, 456); // 3 x 0.4 x 380
+  assert.equal(result.moneySaved, 0.21);
+  assert.equal(result.co2AvoidedG, 60);
+  assert.equal(result.greenScore, 73);
   assert.equal(result.costScore, 100);
-  assert.equal(result.carbonScore, 76);
+  assert.equal(result.carbonScore, 46);
   assert.ok(result.moneySaved > 0 && result.co2AvoidedG > 0);
 });
 
-test("every seeded sample workload saves BOTH money and CO2 at every hour of the day (Singapore default)", () => {
-  const samples = sampleWorkloads(new Date("2027-01-05T00:00:00Z"));
-  for (const s of samples) {
+test("region preference pinned to London rides the midday dip", () => {
+  const result = scheduleWorkload(deferrable({ regionPreference: "eu-west-2" }), { now: NOW, overrides: FULL_OVERRIDES, defaultRegion: "ap-southeast-1" });
+  assert.equal(result.region, "eu-west-2");
+  assert.equal(result.startISO, "2027-01-06T12:00:00.000Z");
+  assert.equal(result.endISO, "2027-01-06T15:00:00.000Z");
+  assert.equal(result.greenScore, 100); // cheapest+cleanest hour in the only allowed region
+  assert.equal(result.costNow, 0.36);
+  assert.equal(result.co2NowG, 516);
+  assert.equal(result.costScheduled, 0.3);
+  assert.equal(result.co2ScheduledG, 120); // 3 x 0.4 x 100
+  assert.equal(result.moneySaved, 0.06);
+  assert.equal(result.co2AvoidedG, 396);
+});
+
+test("every example workflow saves BOTH money and CO2 at every hour of the day (Singapore default)", () => {
+  const examples = exampleWorkflows(new Date("2027-01-05T00:00:00Z"));
+  assert.equal(examples.length, 6);
+  assert.ok(examples.every((w) => w.example === true && w.instanceType && w.notes));
+  for (const s of examples) {
     for (let h = 0; h < 24; h++) {
       const now = new Date(Date.UTC(2027, 0, 5, h, 0, 0));
       if (new Date(s.deadline).getTime() < now.getTime() + s.durationHours * 3600_000) continue; // deadline passed
-      const r = scheduleWorkload({ ...s }, { now, defaultRegion: "ap-southeast-1" });
+      const r = scheduleWorkload({ ...s }, { now, overrides: FULL_OVERRIDES, defaultRegion: "ap-southeast-1" });
       assert.ok(r.moneySaved > 0, `${s.name} at hour ${h}: moneySaved=${r.moneySaved}`);
       assert.ok(r.co2AvoidedG > 0, `${s.name} at hour ${h}: co2AvoidedG=${r.co2AvoidedG}`);
     }
@@ -127,7 +230,11 @@ test("every seeded sample workload saves BOTH money and CO2 at every hour of the
 });
 
 test("region preference is respected", () => {
-  const wins = candidateWindows(deferrable({ regionPreference: "eu-west-2" }), { now: NOW });
+  const wins = candidateWindows(deferrable({ regionPreference: "eu-west-2" }), { now: NOW, overrides: FULL_OVERRIDES });
   assert.ok(wins.length > 0);
   assert.ok(wins.every((w) => w.region === "eu-west-2"));
+});
+
+test("invalid instance type is rejected", () => {
+  assert.throws(() => validateWorkload(deferrable({ instanceType: "p4d.24xlarge" })), /Invalid instance type/);
 });

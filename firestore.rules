@@ -1,0 +1,48 @@
+# CarbonShift — Firestore security rules
+#
+# Deploy with:  firebase deploy --only firestore:rules
+# (or paste into the Firebase console: Firestore Database -> Rules)
+# Project: carbonshift-edc4b (asia-south1). These rules must be deployed
+# before the Firebase backend works — Firestore in production mode denies
+# everything until rules allow it.
+#
+# Model:
+# - Every user owns exactly one subtree: /users/{uid}/** (profile + store docs).
+#   A user can read/write only their own subtree; request.auth.uid is the
+#   Firebase Auth uid, which the server obtains from Google, never from the
+#   client. There is no cross-user read anywhere in the app.
+# - /messages/{id} is create-only and public: the contact form submits
+#   without signing in. Messages can never be read, updated or deleted
+#   through the client SDKs or the REST API — only from the Firebase console
+#   (or a future admin path with its own auth).
+# - Everything else is denied by default.
+
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // The user's own profile document.
+    match /users/{uid} {
+      allow read, write: if request.auth != null && request.auth.uid == uid;
+    }
+
+    // Everything under the user's subtree: store/workloads, store/budgets,
+    // store/alerts, store/org, store/audit (and any future per-user docs).
+    match /users/{uid}/{document=**} {
+      allow read, write: if request.auth != null && request.auth.uid == uid;
+    }
+
+    // Contact-form inbox: anyone may create a message; nobody may read,
+    // update or delete one through the API.
+    match /messages/{messageId} {
+      allow create: if true;
+      allow read, update, delete: if false;
+    }
+
+    // Default deny.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

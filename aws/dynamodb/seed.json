@@ -1,1 +1,248 @@
-{"comment":"SAMPLE DATA ONLY. These 5 workloads are demo/seed rows for the CarbonShift app — they are clearly marked sample: true, use the demo user demo-user-001, and must NOT be treated as real production data. Load them with the AWS CLI (see README.md) only in a dev/demo environment. Deadlines are relative to 2026-12-29; adjust deadlineISO values if you load this later.","items":[{"class":"deferrable","computeUnits":4,"createdAt":"2026-12-29T11:00:00Z","deadlineISO":"2026-12-30T06:00:00Z","durationHours":4,"name":"Nightly ETL Batch","note":"The worked example in lambda/test-event.json. Scheduler picks us-east-1, 01:00-05:00 UTC, Green Score 80.","regionPreference":null,"sample":true,"status":"scheduled","type":"etl","userId":"demo-user-001","workloadId":"wl-001"},{"class":"deferrable","computeUnits":8,"createdAt":"2026-12-29T10:30:00Z","deadlineISO":"2026-12-31T00:00:00Z","durationHours":8,"name":"ML Model Training Run","note":"Long training job pinned to London; the scheduler should place it in the overnight low-carbon hours.","regionPreference":"eu-west-2","sample":true,"status":"queued","type":"ml-training","userId":"demo-user-001","workloadId":"wl-002"},{"class":"urgent","computeUnits":2,"createdAt":"2026-12-29T11:45:00Z","deadlineISO":"2026-12-29T13:00:00Z","durationHours":1,"name":"Fraud-Check API Burst","note":"Urgent: runs now in the cleanest region (London, 190 gCO2/kWh) with no optimisation.","regionPreference":null,"sample":true,"status":"queued","type":"batch","userId":"demo-user-001","workloadId":"wl-003"},{"class":"deferrable","computeUnits":2,"createdAt":"2026-12-29T09:15:00Z","deadlineISO":"2026-12-30T12:00:00Z","durationHours":2,"name":"Weekly Analytics Report","note":"Short deferrable job pinned to Mumbai; demonstrates regionPreference restricting the candidate set.","regionPreference":"ap-south-1","sample":true,"status":"queued","type":"batch","userId":"demo-user-001","workloadId":"wl-004"},{"class":"deferrable","computeUnits":6,"createdAt":"2026-12-29T08:00:00Z","deadlineISO":"2026-12-30T18:00:00Z","durationHours":6,"name":"Video Transcode Queue","note":"Six-hour job with a wide deadline window — the largest candidate set of the five, good for showing Green Score spread.","regionPreference":null,"sample":true,"status":"queued","type":"render","userId":"demo-user-001","workloadId":"wl-005"}],"sample":true,"table":"CarbonShift-Workloads"}
+[
+  {
+    "userId": {
+      "S": "example-user-001"
+    },
+    "workloadId": {
+      "S": "wl-001"
+    },
+    "name": {
+      "S": "Nightly database backup"
+    },
+    "type": {
+      "S": "backup"
+    },
+    "class": {
+      "S": "deferrable"
+    },
+    "durationHours": {
+      "N": "3"
+    },
+    "deadlineISO": {
+      "S": "2027-06-30T19:00:00Z"
+    },
+    "computeUnits": {
+      "N": "1"
+    },
+    "instanceType": {
+      "S": "t3.medium"
+    },
+    "regionPreference": {
+      "S": "any"
+    },
+    "status": {
+      "S": "queued"
+    },
+    "notes": {
+      "S": "Nightly pg_dump of the production Postgres cluster (~800 GB) plus WAL archiving to object storage. Must finish before the 08:00 analytics refresh."
+    },
+    "example": {
+      "BOOL": true
+    }
+  },
+  {
+    "userId": {
+      "S": "example-user-001"
+    },
+    "workloadId": {
+      "S": "wl-002"
+    },
+    "name": {
+      "S": "Daily ETL batch job"
+    },
+    "type": {
+      "S": "batch"
+    },
+    "class": {
+      "S": "deferrable"
+    },
+    "durationHours": {
+      "N": "4"
+    },
+    "deadlineISO": {
+      "S": "2027-06-30T19:00:00Z"
+    },
+    "computeUnits": {
+      "N": "2"
+    },
+    "instanceType": {
+      "S": "c5.large"
+    },
+    "regionPreference": {
+      "S": "any"
+    },
+    "status": {
+      "S": "queued"
+    },
+    "notes": {
+      "S": "Transforms yesterday's clickstream and orders into the analytics warehouse. Runs after the 02:00 data freeze; compute-heavy, so it uses compute-optimised instances."
+    },
+    "example": {
+      "BOOL": true
+    }
+  },
+  {
+    "userId": {
+      "S": "example-user-001"
+    },
+    "workloadId": {
+      "S": "wl-003"
+    },
+    "name": {
+      "S": "ML model training run"
+    },
+    "type": {
+      "S": "ml-training"
+    },
+    "class": {
+      "S": "deferrable"
+    },
+    "durationHours": {
+      "N": "6"
+    },
+    "deadlineISO": {
+      "S": "2027-07-02T19:00:00Z"
+    },
+    "computeUnits": {
+      "N": "1"
+    },
+    "instanceType": {
+      "S": "g4dn.xlarge"
+    },
+    "regionPreference": {
+      "S": "any"
+    },
+    "status": {
+      "S": "queued"
+    },
+    "notes": {
+      "S": "Fine-tunes the recommendation model on last week's interactions. GPU job on a g4dn instance, checkpointed every 30 minutes so it can pause and resume."
+    },
+    "example": {
+      "BOOL": true
+    }
+  },
+  {
+    "userId": {
+      "S": "example-user-001"
+    },
+    "workloadId": {
+      "S": "wl-004"
+    },
+    "name": {
+      "S": "Weekly analytics report"
+    },
+    "type": {
+      "S": "report"
+    },
+    "class": {
+      "S": "deferrable"
+    },
+    "durationHours": {
+      "N": "2"
+    },
+    "deadlineISO": {
+      "S": "2027-07-01T19:00:00Z"
+    },
+    "computeUnits": {
+      "N": "1"
+    },
+    "instanceType": {
+      "S": "t3.medium"
+    },
+    "regionPreference": {
+      "S": "any"
+    },
+    "status": {
+      "S": "queued"
+    },
+    "notes": {
+      "S": "Aggregates the week's revenue, signups and churn into the Monday leadership report. Deadline is Monday 09:00."
+    },
+    "example": {
+      "BOOL": true
+    }
+  },
+  {
+    "userId": {
+      "S": "example-user-001"
+    },
+    "workloadId": {
+      "S": "wl-005"
+    },
+    "name": {
+      "S": "Log processing and archival"
+    },
+    "type": {
+      "S": "batch"
+    },
+    "class": {
+      "S": "deferrable"
+    },
+    "durationHours": {
+      "N": "2"
+    },
+    "deadlineISO": {
+      "S": "2027-06-30T19:00:00Z"
+    },
+    "computeUnits": {
+      "N": "1"
+    },
+    "instanceType": {
+      "S": "c5.large"
+    },
+    "regionPreference": {
+      "S": "eu-west-1"
+    },
+    "status": {
+      "S": "queued"
+    },
+    "notes": {
+      "S": "Parses application logs from the Ireland region, compresses and archives them to cold storage. Pinned to eu-west-1 for data residency."
+    },
+    "example": {
+      "BOOL": true
+    }
+  },
+  {
+    "userId": {
+      "S": "example-user-001"
+    },
+    "workloadId": {
+      "S": "wl-006"
+    },
+    "name": {
+      "S": "Cross-region data synchronisation"
+    },
+    "type": {
+      "S": "sync"
+    },
+    "class": {
+      "S": "deferrable"
+    },
+    "durationHours": {
+      "N": "1"
+    },
+    "deadlineISO": {
+      "S": "2027-06-30T19:00:00Z"
+    },
+    "computeUnits": {
+      "N": "1"
+    },
+    "instanceType": {
+      "S": "t3.small"
+    },
+    "regionPreference": {
+      "S": "any"
+    },
+    "status": {
+      "S": "queued"
+    },
+    "notes": {
+      "S": "Replicates product-catalogue changes from the primary region to read replicas every night. Light job, small instance."
+    },
+    "example": {
+      "BOOL": true
+    }
+  }
+]

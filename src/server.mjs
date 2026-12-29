@@ -6,15 +6,21 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { REGIONS, scheduleWorkload, candidateWindows, validateWorkload, round2 } from "./src/engine.mjs";
-import { getIntensities, overridesFromIntensities } from "./src/carbon.mjs";
-import { readCollection, writeCollection, storageKind } from "./src/store.mjs";
+import { REGIONS, INSTANCE_TYPES, scheduleWorkload, candidateWindows, validateWorkload, round2, loadPriceTable, priceTableMeta } from "./engine.mjs";
+import { getIntensities, overridesFromIntensities } from "./carbon.mjs";
+import { readCollection, writeCollection, storageKind, enterFirebaseContext, firebaseDeleteUserData } from "./store.mjs";
+import {
+  firebaseEnabled, fbSignUp, fbSignIn, fbLookup, fbSendVerification,
+  fbChangePassword, fbDeleteAccount, fbRefreshToken, fsCreatePublicDoc,
+} from "./firebase.mjs";
 import {
   hashPassword, verifyPassword, newSessionToken, hashToken, sessionExpiry,
   sessionCookie, clearSessionCookie, parseCookies, newId, isValidEmail,
-} from "./src/auth.mjs";
-import { sampleWorkloads, defaultBudgets } from "./src/seed.mjs";
-import { layout, pages } from "./src/views.mjs";
+  validatePassword,
+} from "./auth.mjs";
+import { exampleWorkflows, defaultBudgets } from "./seed.mjs";
+import { TIMEZONES } from "./timezone.mjs";
+import { layout, pages } from "./views.mjs";
 
 export const VERSION = "1.0.0";
 const PORT = process.env.PORT || 3000;
@@ -22,6 +28,44 @@ const PORT = process.env.PORT || 3000;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, "..");
 const PUBLIC = path.join(ROOT, "public");
+
+// --- Security --------------------------------------------------------------
+// Headers applied to every response (pages, APIs, static files).
+const SECURITY_HEADERS = {
+  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+  "Content-Security-Policy":
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+    "img-src 'self' data:; font-src 'self'; connect-src 'self'; " +
+    "frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+};
+
+// Per-process, in-memory rate limiting for the auth endpoints. (On Vercel
+// each function instance keeps its own counters; the limits still blunt
+// credential-stuffing bursts. A shared store would be needed for exact
+// global counts across instances.)
+const rateLimits = new Map();
+function rateLimitExceeded(key, max, windowMs) {
+  const now = Date.now();
+  const entry = rateLimits.get(key);
+  if (!entry || now > entry.resetAt) {
+    rateLimits.set(key, { count: 1, resetAt: now + windowMs });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > max;
+}
+function rateLimitReset(key) {
+  rateLimits.delete(key);
+}
+function clientIp(req) {
+  const fwd = req.headers["x-forwarded-for"];
+  if (fwd) return String(fwd).split(",")[0].trim().slice(0, 64);
+  return (req.socket?.remoteAddress || "").slice(0, 64);
+}
 
 const MIME = {
   ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
@@ -67,10 +111,16 @@ function parseFormBody(raw) {
   return out;
 }
 
+const MAX_BODY_BYTES = 1_000_000;
 async function readBody(req) {
   const ct = req.headers["content-type"] || "";
   const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) throw Object.assign(new Error("Request body too large"), { status: 413 });
+    chunks.push(chunk);
+  }
   const raw = Buffer.concat(chunks).toString("utf8");
   if (!raw) return {};
   if (ct.includes("application/json")) {
@@ -83,26 +133,81 @@ function err(res, status, message) {
   sendJson(res, status, { error: message });
 }
 
-function findUserBySession(users, token) {
+// Sessions live in the Blob/local "sessions" collection in both modes, keyed
+// by token hash: { userId, createdAt, expiresAt, fbIdToken?, fbRefreshToken?,
+// fbTokenExpiry? }. In Firebase mode the session yields the Firebase tokens
+// the server needs for Firestore; the ID token is refreshed when it is about
+// to expire, and the Firebase context is set for the rest of the request.
+// Resolve the signed-in user from the session cookie. Shared by the API
+// auth guard and by page rendering (header nav + alert badge). Returns null
+// when there is no valid session. In Firebase mode a stale ID token is
+// refreshed from the stored refresh token, and the Firebase context is set
+// for the rest of the request.
+async function loadSessionUser(req) {
+  const token = parseCookies(req).cs_session;
   if (!token) return null;
-  const tokenHash = hashToken(token);
-  for (const user of Object.values(users)) {
-    const s = (user.sessions || {})[tokenHash];
-    if (s && new Date(s.expiresAt).getTime() > Date.now()) return user;
+  const sessions = await readCollection("sessions");
+  const session = sessions[hashToken(token)];
+  if (!session || new Date(session.expiresAt).getTime() <= Date.now()) return null;
+  let fb = null;
+  if (firebaseEnabled()) {
+    let idToken = session.fbIdToken;
+    const expiryMs = (session.fbTokenExpiry || 0) * 1000;
+    if (!idToken || !session.fbRefreshToken || expiryMs < Date.now() + 60_000) {
+      if (!session.fbRefreshToken) return null;
+      try {
+        const refreshed = await fbRefreshToken(session.fbRefreshToken);
+        idToken = refreshed.idToken;
+        session.fbIdToken = refreshed.idToken;
+        session.fbRefreshToken = refreshed.refreshToken;
+        session.fbTokenExpiry = Math.floor(Date.now() / 1000) + refreshed.expiresIn;
+        sessions[hashToken(token)] = session;
+        await writeCollection("sessions", sessions);
+      } catch {
+        return null;
+      }
+    }
+    fb = { uid: session.userId, idToken };
+    enterFirebaseContext(fb);
   }
-  return null;
+  const users = await readCollection("users");
+  const user = users[session.userId];
+  if (!user) return null;
+  return { user, fb, sessionToken: token };
 }
 
 async function requireAuth(req, res) {
-  const users = await readCollection("users");
-  const token = parseCookies(req).cs_session;
-  const user = findUserBySession(users, token);
-  if (!user) { err(res, 401, "Not signed in"); return null; }
-  return { users, user };
+  const auth = await loadSessionUser(req);
+  if (!auth) { err(res, 401, "Not signed in"); return null; }
+  return auth;
+}
+
+// Mint a server session (30 days) and persist it. In Firebase mode the
+// Firebase tokens ride in the session record so later requests can act on
+// the user's behalf in Firestore.
+async function createSession(userId, fbAuth) {
+  const token = newSessionToken();
+  const sessions = await readCollection("sessions");
+  sessions[hashToken(token)] = {
+    userId,
+    createdAt: new Date().toISOString(),
+    expiresAt: sessionExpiry(),
+    ...(fbAuth ? {
+      fbIdToken: fbAuth.idToken,
+      fbRefreshToken: fbAuth.refreshToken,
+      fbTokenExpiry: Math.floor(Date.now() / 1000) + (fbAuth.expiresIn || 3600),
+    } : {}),
+  };
+  await writeCollection("sessions", sessions);
+  return token;
 }
 
 function publicUser(user) {
-  return { id: user.id, name: user.name, email: user.email, defaultRegion: user.defaultRegion, createdAt: user.createdAt };
+  return {
+    id: user.id, name: user.name, email: user.email, defaultRegion: user.defaultRegion,
+    timezone: user.timezone || "UTC", createdAt: user.createdAt,
+    ...(user.emailVerified !== undefined ? { emailVerified: user.emailVerified } : {}),
+  };
 }
 
 function addHistory(workload, action, detail) {
@@ -111,16 +216,18 @@ function addHistory(workload, action, detail) {
   return workload;
 }
 
+// First sign-in seeds the six real-world example workflows (labelled
+// "Example" in the UI; not the user's own jobs; deletable).
 async function seedIfNeeded(userId) {
   const workloads = await readCollection("workloads");
   const mine = Object.values(workloads).filter((w) => w.userId === userId);
   const users = await readCollection("users");
   const user = users[userId];
   if (mine.length === 0 && user && !user.seeded) {
-    const samples = sampleWorkloads();
-    for (const s of samples) {
+    const examples = exampleWorkflows();
+    for (const s of examples) {
       s.userId = userId;
-      workloads[s.id] = addHistory(s, "created", "Sample workload added on first sign-in");
+      workloads[s.id] = addHistory(s, "created", "Example workflow added on first sign-in");
     }
     await writeCollection("workloads", workloads);
     user.seeded = true;
@@ -137,6 +244,33 @@ async function createAlert(userId, type, title, message) {
   alerts[alert.id] = alert;
   await writeCollection("alerts", alerts);
   return alert;
+}
+
+// Audit log: every scheduling decision (and budget/org change) is recorded
+// with who, what and when, so a company can review exactly what CarbonShift
+// did on its behalf. Entries are per-account and deleted with the account.
+async function addAudit(req, user, action, workloadId, workloadName, detail) {
+  const audit = await readCollection("audit");
+  const entry = {
+    id: newId("au"),
+    userId: user.id,
+    userEmail: user.email,
+    action,
+    workloadId: workloadId || null,
+    workloadName: workloadName || null,
+    detail,
+    ip: clientIp(req),
+    at: new Date().toISOString(),
+  };
+  audit[entry.id] = entry;
+  const ids = Object.keys(audit);
+  if (ids.length > 1000) {
+    // Keep the newest 1000 entries.
+    const sorted = ids.sort((a, b) => new Date(audit[a].at) - new Date(b.at));
+    for (const old of sorted.slice(0, ids.length - 1000)) delete audit[old];
+  }
+  await writeCollection("audit", audit);
+  return entry;
 }
 
 // Budget usage from scheduled + completed workloads this month.
@@ -188,43 +322,112 @@ async function checkBudgetAlerts(userId) {
 
 // --- API handlers ----------------------------------------------------------
 async function apiAuthSignup(req, res) {
+  if (rateLimitExceeded(`signup:${clientIp(req)}`, 20, 60 * 60_000)) {
+    res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "3600" });
+    res.end(JSON.stringify({ error: "Too many accounts created from this address. Try again later." }));
+    return;
+  }
   const body = await readBody(req);
   const name = (body.name || "").trim();
   const email = (body.email || "").trim().toLowerCase();
   const password = body.password || "";
   const defaultRegion = body.defaultRegion || "ap-southeast-1";
+  const timezone = TIMEZONES.includes(body.timezone) ? body.timezone : "UTC";
   if (!name) return err(res, 400, "Name is required");
+  if (name.length > 120) return err(res, 400, "Name must be 120 characters or fewer");
   if (!isValidEmail(email)) return err(res, 400, "Enter a valid email address");
-  if (password.length < 8) return err(res, 400, "Password must be at least 8 characters");
+  const pwError = validatePassword(password);
+  if (pwError) return err(res, 400, pwError);
   if (!REGIONS[defaultRegion]) return err(res, 400, "Invalid default region");
+  if (firebaseEnabled()) {
+    // Firebase Auth owns the credential. Duplicate emails are rejected by
+    // Firebase itself (EMAIL_EXISTS -> human message in firebase.mjs).
+    let fbAuth;
+    try {
+      fbAuth = await fbSignUp(email, password);
+    } catch (e) {
+      return err(res, e.status || 400, e.message);
+    }
+    enterFirebaseContext({ uid: fbAuth.uid, idToken: fbAuth.idToken });
+    const user = {
+      id: fbAuth.uid, name, email, defaultRegion, timezone,
+      createdAt: new Date().toISOString(), seeded: false, emailVerified: false,
+    };
+    await writeCollection("users", { [user.id]: user });
+    // Verification email is best-effort here; the user can resend it from
+    // Settings. A failure to send must not fail the signup.
+    try { await fbSendVerification(fbAuth.idToken); } catch { /* resend available */ }
+    const token = await createSession(user.id, fbAuth);
+    await seedIfNeeded(user.id);
+    res.writeHead(201, { "Content-Type": "application/json", "Set-Cookie": sessionCookie(token) });
+    res.end(JSON.stringify({ user: publicUser(user) }));
+    return;
+  }
   const users = await readCollection("users");
   if (Object.values(users).some((u) => u.email === email)) return err(res, 400, "An account with this email already exists");
   const user = {
     id: newId("u"), name, email, passwordHash: hashPassword(password),
-    defaultRegion, createdAt: new Date().toISOString(), sessions: {}, seeded: false,
+    defaultRegion, timezone, createdAt: new Date().toISOString(), seeded: false,
   };
-  const token = newSessionToken();
-  user.sessions[hashToken(token)] = { createdAt: new Date().toISOString(), expiresAt: sessionExpiry() };
   users[user.id] = user;
   await writeCollection("users", users);
+  const token = await createSession(user.id, null);
   await seedIfNeeded(user.id);
   res.writeHead(201, { "Content-Type": "application/json", "Set-Cookie": sessionCookie(token) });
   res.end(JSON.stringify({ user: publicUser(user) }));
 }
 
 async function apiAuthLogin(req, res) {
+  // Keyed by IP + account: one account's failed attempts must not lock out
+  // every other user behind the same shared IP (office / NAT). Brute force
+  // against a single account is still capped at 10 failures per 15 minutes.
   const body = await readBody(req);
   const email = (body.email || "").trim().toLowerCase();
   const password = body.password || "";
+  const loginKey = `login:${clientIp(req)}:${email}`;
+  if (rateLimitExceeded(loginKey, 10, 15 * 60_000)) {
+    res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "900" });
+    res.end(JSON.stringify({ error: "Too many failed login attempts. Try again in 15 minutes." }));
+    return;
+  }
+  if (firebaseEnabled()) {
+    let fbAuth;
+    try {
+      fbAuth = await fbSignIn(email, password);
+    } catch (e) {
+      return err(res, e.status || 401, e.message);
+    }
+    rateLimitReset(loginKey);
+    enterFirebaseContext({ uid: fbAuth.uid, idToken: fbAuth.idToken });
+    let info = null;
+    try { info = await fbLookup(fbAuth.idToken); } catch { /* verified flag stays as stored */ }
+    const users = await readCollection("users");
+    let user = users[fbAuth.uid];
+    if (!user) {
+      // Account exists in Firebase but has no profile yet (e.g. created
+      // before this backend): build a minimal profile from the Firebase record.
+      user = {
+        id: fbAuth.uid, name: email.split("@")[0], email,
+        defaultRegion: "ap-southeast-1", timezone: "UTC", createdAt: new Date().toISOString(),
+        seeded: false, emailVerified: Boolean(info?.emailVerified),
+      };
+    } else if (info) {
+      user = { ...user, emailVerified: Boolean(info.emailVerified) };
+    }
+    await writeCollection("users", { [user.id]: user });
+    const token = await createSession(user.id, fbAuth);
+    await seedIfNeeded(user.id);
+    res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": sessionCookie(token) });
+    res.end(JSON.stringify({ user: publicUser(user) }));
+    return;
+  }
   const users = await readCollection("users");
   const user = Object.values(users).find((u) => u.email === email);
   if (!user || !verifyPassword(password, user.passwordHash)) {
     return err(res, 401, "Incorrect email or password");
   }
-  const token = newSessionToken();
-  user.sessions = user.sessions || {};
-  user.sessions[hashToken(token)] = { createdAt: new Date().toISOString(), expiresAt: sessionExpiry() };
-  await writeCollection("users", users);
+  rateLimitReset(loginKey);
+  const token = await createSession(user.id, null);
   await seedIfNeeded(user.id);
   res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": sessionCookie(token) });
   res.end(JSON.stringify({ user: publicUser(user) }));
@@ -233,25 +436,61 @@ async function apiAuthLogin(req, res) {
 async function apiAuthLogout(req, res) {
   const token = parseCookies(req).cs_session;
   if (token) {
-    const users = await readCollection("users");
-    const user = findUserBySession(users, token);
-    if (user) {
-      delete user.sessions[hashToken(token)];
-      await writeCollection("users", users);
+    const sessions = await readCollection("sessions");
+    if (sessions[hashToken(token)]) {
+      delete sessions[hashToken(token)];
+      await writeCollection("sessions", sessions);
     }
   }
   res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": clearSessionCookie() });
   res.end(JSON.stringify({ ok: true }));
 }
 
+// Resend the Firebase email-verification message. Firebase mode only.
+async function apiAuthResendVerification(req, res) {
+  const auth = await requireAuth(req, res);
+  if (!auth) return;
+  if (!firebaseEnabled() || !auth.fb) return err(res, 400, "Email verification is available with Firebase auth only");
+  try {
+    await fbSendVerification(auth.fb.idToken);
+    sendJson(res, 200, { ok: true });
+  } catch (e) {
+    err(res, e.status || 400, e.message);
+  }
+}
+
 async function apiAuthChangePassword(req, res) {
   const auth = await requireAuth(req, res);
   if (!auth) return;
-  const { users, user } = auth;
+  const { user } = auth;
   const body = await readBody(req);
+  const pwError = validatePassword(body.newPassword || "");
+  if (pwError) return err(res, 400, pwError);
+  if (firebaseEnabled()) {
+    // Confirm the current password with Firebase, then change it there.
+    // The change returns fresh tokens, which replace the ones in this session.
+    try {
+      await fbSignIn(user.email, body.currentPassword || "");
+      const changed = await fbChangePassword(auth.fb.idToken, body.newPassword);
+      const sessions = await readCollection("sessions");
+      const session = sessions[hashToken(auth.sessionToken)];
+      if (session) {
+        session.fbIdToken = changed.idToken;
+        session.fbRefreshToken = changed.refreshToken;
+        session.fbTokenExpiry = Math.floor(Date.now() / 1000) + changed.expiresIn;
+        sessions[hashToken(auth.sessionToken)] = session;
+        await writeCollection("sessions", sessions);
+      }
+    } catch (e) {
+      return err(res, e.status || 400, e.message);
+    }
+    sendJson(res, 200, { ok: true });
+    return;
+  }
   if (!verifyPassword(body.currentPassword || "", user.passwordHash)) return err(res, 400, "Current password is incorrect");
-  if ((body.newPassword || "").length < 8) return err(res, 400, "New password must be at least 8 characters");
-  user.passwordHash = hashPassword(body.newPassword);
+  const users = await readCollection("users");
+  const stored = users[user.id];
+  stored.passwordHash = hashPassword(body.newPassword);
   await writeCollection("users", users);
   sendJson(res, 200, { ok: true });
 }
@@ -259,20 +498,43 @@ async function apiAuthChangePassword(req, res) {
 async function apiAuthDeleteAccount(req, res) {
   const auth = await requireAuth(req, res);
   if (!auth) return;
-  const { users, user } = auth;
+  const { user } = auth;
   const body = await readBody(req);
-  if (!verifyPassword(body.password || "", user.passwordHash)) return err(res, 400, "Password is incorrect");
-  delete users[user.id];
-  await writeCollection("users", users);
-  const workloads = await readCollection("workloads");
-  for (const [id, w] of Object.entries(workloads)) if (w.userId === user.id) delete workloads[id];
-  await writeCollection("workloads", workloads);
-  const budgets = await readCollection("budgets");
-  delete budgets[user.id];
-  await writeCollection("budgets", budgets);
-  const alerts = await readCollection("alerts");
-  for (const [id, a] of Object.entries(alerts)) if (a.userId === user.id) delete alerts[id];
-  await writeCollection("alerts", alerts);
+  if (firebaseEnabled()) {
+    // Confirm the password with Firebase, then delete the Firebase account
+    // and every Firestore document the user owns.
+    try {
+      const confirmed = await fbSignIn(user.email, body.password || "");
+      await fbDeleteAccount(confirmed.idToken);
+    } catch (e) {
+      return err(res, e.status || 400, e.message);
+    }
+    await firebaseDeleteUserData(auth.fb);
+  } else {
+    const users = await readCollection("users");
+    const stored = users[user.id];
+    if (!stored || !verifyPassword(body.password || "", stored.passwordHash)) return err(res, 400, "Password is incorrect");
+    delete users[user.id];
+    await writeCollection("users", users);
+    const workloads = await readCollection("workloads");
+    for (const [id, w] of Object.entries(workloads)) if (w.userId === user.id) delete workloads[id];
+    await writeCollection("workloads", workloads);
+    const budgets = await readCollection("budgets");
+    delete budgets[user.id];
+    await writeCollection("budgets", budgets);
+    const alerts = await readCollection("alerts");
+    for (const [id, a] of Object.entries(alerts)) if (a.userId === user.id) delete alerts[id];
+    await writeCollection("alerts", alerts);
+    const orgs = await readCollection("org");
+    delete orgs[user.id];
+    await writeCollection("org", orgs);
+    const audit = await readCollection("audit");
+    for (const [id, a] of Object.entries(audit)) if (a.userId === user.id) delete audit[id];
+    await writeCollection("audit", audit);
+  }
+  const sessions = await readCollection("sessions");
+  for (const [hash, sess] of Object.entries(sessions)) if (sess.userId === user.id) delete sessions[hash];
+  await writeCollection("sessions", sessions);
   res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": clearSessionCookie() });
   res.end(JSON.stringify({ ok: true }));
 }
@@ -282,14 +544,15 @@ async function apiAuthMe(req, res, auth) {
 }
 
 async function apiProfileUpdate(req, res, auth) {
-  const { users, user } = auth;
+  const { user } = auth;
   const body = await readBody(req);
   const name = (body.name || "").trim();
   if (!name) return err(res, 400, "Name is required");
   if (body.defaultRegion && !REGIONS[body.defaultRegion]) return err(res, 400, "Invalid default region");
   user.name = name;
   if (body.defaultRegion) user.defaultRegion = body.defaultRegion;
-  await writeCollection("users", users);
+  if (body.timezone && TIMEZONES.includes(body.timezone)) user.timezone = body.timezone;
+  await writeCollection("users", { [user.id]: user });
   sendJson(res, 200, { user: publicUser(user) });
 }
 
@@ -301,6 +564,7 @@ function sanitizeWorkloadInput(body) {
     durationHours: Number(body.durationHours),
     deadline: body.deadline ? new Date(body.deadline).toISOString() : null,
     computeUnits: body.computeUnits === undefined || body.computeUnits === "" ? 1 : Number(body.computeUnits),
+    instanceType: body.instanceType || "t3.medium",
     regionPreference: body.regionPreference || "any",
   };
 }
@@ -324,8 +588,14 @@ async function apiWorkloadsCreate(req, res, auth) {
     }
   }
   const now = new Date().toISOString();
+  let vcpus = null;
+  try {
+    const table = loadPriceTable();
+    vcpus = (table.instanceTypes?.[input.instanceType]?.vcpus || 2) * input.computeUnits;
+  } catch { /* price table missing: vcpus stays null, scheduling will report it */ }
   const workload = {
-    id: newId("wl"), userId: auth.user.id, ...input, status: "queued", sample: false,
+    id: newId("wl"), userId: auth.user.id, ...input, vcpus, notes: (body.notes || "").trim() || null,
+    status: "queued", example: false,
     createdAt: now, scheduledWindow: null, greenScore: null, costScore: null, carbonScore: null,
     costNow: null, costScheduled: null, co2NowG: null, co2ScheduledG: null,
     moneySaved: null, co2AvoidedG: null, history: [],
@@ -334,6 +604,8 @@ async function apiWorkloadsCreate(req, res, auth) {
   const workloads = await readCollection("workloads");
   workloads[workload.id] = workload;
   await writeCollection("workloads", workloads);
+  await addAudit(req, auth.user, "created", workload.id, workload.name,
+    `Workload created (${workload.class}, ${workload.durationHours}h, ${workload.instanceType} x${workload.computeUnits})`);
   sendJson(res, 201, { workload });
 }
 
@@ -367,12 +639,20 @@ async function apiWorkloadUpdate(req, res, auth, id) {
 async function apiWorkloadDelete(req, res, auth, id) {
   const found = await getOwnWorkload(req, res, auth, id);
   if (!found) return;
+  const name = found.workload.name;
   delete found.workloads[id];
   await writeCollection("workloads", found.workloads);
+  await addAudit(req, auth.user, "deleted", id, name, `Workload "${name}" deleted`);
   sendJson(res, 200, { ok: true });
 }
 
 async function apiWorkloadSchedule(req, res, auth, id) {
+  // Email verification gate (Firebase mode): scheduling is a real action on
+  // a real account, so the email must be verified first. Viewing windows and
+  // managing workloads is still allowed unverified.
+  if (firebaseEnabled() && auth.user.emailVerified === false) {
+    return err(res, 403, "Please verify your email address before scheduling. Use the verification link sent to your inbox, or resend it from Settings.");
+  }
   const found = await getOwnWorkload(req, res, auth, id);
   if (!found) return;
   const { workloads, workload } = found;
@@ -382,11 +662,12 @@ async function apiWorkloadSchedule(req, res, auth, id) {
     const intensities = await currentIntensities();
     const overrides = overridesFromIntensities(intensities);
     result = scheduleWorkload(workload, { now: new Date(), overrides, defaultRegion: auth.user.defaultRegion || "ap-southeast-1" });
-    workload.carbonSource = intensities.values[result.region]?.source || "reference";
+    workload.carbonSource = intensities.values[result.region]?.source || "unavailable";
     workload.carbonLiveAvailable = intensities.liveAvailable;
   } catch (e) {
     return err(res, 400, e.message);
   }
+  workload.baselineRegion = result.baselineRegion;
   workload.scheduledWindow = { region: result.region, startISO: result.startISO, endISO: result.endISO };
   workload.greenScore = result.greenScore;
   workload.costScore = result.costScore;
@@ -402,6 +683,8 @@ async function apiWorkloadSchedule(req, res, auth, id) {
     `${wasScheduled ? "Re-scheduled" : "Scheduled"} in ${REGIONS[result.region].label} from ${result.startISO} to ${result.endISO} · Green Score ${result.greenScore} · saved $${result.moneySaved.toFixed(2)} and ${result.co2AvoidedG} g CO₂ vs running now`);
   workloads[id] = workload;
   await writeCollection("workloads", workloads);
+  await addAudit(req, auth.user, wasScheduled ? "rescheduled" : "scheduled", id, workload.name,
+    `${wasScheduled ? "Re-scheduled" : "Scheduled"} in ${REGIONS[result.region].label} from ${result.startISO} to ${result.endISO} · Green Score ${result.greenScore} · saved $${result.moneySaved.toFixed(2)} and ${result.co2AvoidedG} g CO₂ vs running now in ${REGIONS[result.baselineRegion].label}`);
   if (wasScheduled) {
     await createAlert(auth.user.id, "rescheduled", "Workload rescheduled",
       `"${workload.name}" was rescheduled to ${REGIONS[result.region].label} starting ${new Date(result.startISO).toLocaleString()} (Green Score ${result.greenScore}).`);
@@ -421,6 +704,7 @@ async function apiWorkloadComplete(req, res, auth, id) {
   addHistory(workload, "completed", "Workload marked completed");
   workloads[id] = workload;
   await writeCollection("workloads", workloads);
+  await addAudit(req, auth.user, "completed", id, workload.name, `Workload "${workload.name}" marked completed`);
   await checkBudgetAlerts(auth.user.id);
   sendJson(res, 200, { workload });
 }
@@ -477,6 +761,8 @@ async function apiBudgetsPut(req, res, auth) {
     updatedAt: new Date().toISOString(),
   };
   await writeCollection("budgets", budgets);
+  await addAudit(req, auth.user, "budgets-updated", null, null,
+    `Monthly budgets set to $${moneyBudgetUsd} and ${carbonBudgetKg} kg CO₂`);
   await checkBudgetAlerts(auth.user.id);
   sendJson(res, 200, { budgets: { moneyBudgetUsd, carbonBudgetKg } });
 }
@@ -499,7 +785,7 @@ async function apiAlertRead(req, res, auth, id) {
 }
 
 async function apiDashboard(req, res, auth) {
-  const [workloads, budgets] = await Promise.all([readCollection("workloads"), readCollection("budgets")]);
+  const [workloads, budgets, orgs] = await Promise.all([readCollection("workloads"), readCollection("budgets"), readCollection("org")]);
   const mine = Object.values(workloads).filter((w) => w.userId === auth.user.id);
   const scheduled = mine.filter((w) => ["scheduled", "completed"].includes(w.status));
   const moneySaved = round2(mine.reduce((s, w) => s + (w.moneySaved || 0), 0));
@@ -525,10 +811,13 @@ async function apiDashboard(req, res, auth) {
   const usage = budgetUsage(workloads, auth.user.id);
   const intensities = await currentIntensities();
   sendJson(res, 200, {
+    emailVerified: auth.user.emailVerified ?? null,
+    firebase: firebaseEnabled(),
     totals: { moneySaved, co2AvoidedG: co2Avoided, scheduledCount: scheduled.length, workloadCount: mine.length, avgGreenScore },
     workloads: mine.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)),
     daily: Object.values(days),
     budgets: { moneyBudgetUsd: budget.moneyBudgetUsd, carbonBudgetKg: budget.carbonBudgetKg, usage },
+    org: { companyName: orgs[auth.user.id]?.companyName || "", department: orgs[auth.user.id]?.department || "" },
     carbon: {
       values: Object.fromEntries(Object.entries(intensities.values).map(([r, v]) => [r, { intensity: v.intensity, source: v.source }])),
       liveAvailable: intensities.liveAvailable,
@@ -538,12 +827,72 @@ async function apiDashboard(req, res, auth) {
 }
 
 async function apiHealth(req, res) {
-  let londonSource = "reference";
+  let londonSource = "unavailable";
   try {
     const intensities = await currentIntensities();
-    londonSource = intensities.values["eu-west-2"]?.source || "reference";
-  } catch { /* health stays up; london stays reference */ }
-  sendJson(res, 200, { ok: true, version: VERSION, storage: storageKind(), carbon: { london: londonSource } });
+    londonSource = intensities.values["eu-west-2"]?.source || "unavailable";
+  } catch { /* health stays up; london stays unavailable */ }
+  sendJson(res, 200, { ok: true, version: VERSION, storage: storageKind(), backend: firebaseEnabled() ? "firestore" : storageKind(), firebase: firebaseEnabled(), carbon: { london: londonSource } });
+}
+
+async function apiOrgGet(req, res, auth) {
+  const orgs = await readCollection("org");
+  const org = orgs[auth.user.id] || { companyName: "", department: "" };
+  sendJson(res, 200, { org: { companyName: org.companyName || "", department: org.department || "" } });
+}
+
+async function apiOrgPut(req, res, auth) {
+  const body = await readBody(req);
+  const companyName = (body.companyName || "").trim();
+  const department = (body.department || "").trim();
+  if (companyName.length > 120) return err(res, 400, "Company name must be 120 characters or fewer");
+  if (department.length > 120) return err(res, 400, "Department must be 120 characters or fewer");
+  const orgs = await readCollection("org");
+  orgs[auth.user.id] = { companyName, department, updatedAt: new Date().toISOString() };
+  await writeCollection("org", orgs);
+  await addAudit(req, auth.user, "org-updated", null, null,
+    `Organisation settings updated${companyName ? ` — ${companyName}` : ""}`);
+  sendJson(res, 200, { org: { companyName, department } });
+}
+
+async function apiAuditList(req, res, auth) {
+  const audit = await readCollection("audit");
+  const mine = Object.values(audit)
+    .filter((a) => a.userId === auth.user.id)
+    .sort((a, b) => new Date(b.at) - new Date(a.at))
+    .slice(0, 200);
+  sendJson(res, 200, { audit: mine });
+}
+
+function csvCell(v) {
+  if (v === null || v === undefined) return "";
+  const s = String(v);
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+async function apiExportCsv(req, res, auth) {
+  const workloads = await readCollection("workloads");
+  const mine = Object.values(workloads)
+    .filter((w) => w.userId === auth.user.id)
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  const header = ["workload", "type", "class", "instance_type", "compute_units", "region", "start", "end", "status", "green_score", "cost_now_usd", "cost_scheduled_usd", "money_saved_usd", "co2_now_g", "co2_scheduled_g", "co2_avoided_g", "baseline_region", "created"];
+  const lines = [header.join(",")];
+  for (const w of mine) {
+    lines.push([
+      w.name, w.type, w.class, w.instanceType || "", w.computeUnits,
+      w.scheduledWindow?.region || "", w.scheduledWindow?.startISO || "", w.scheduledWindow?.endISO || "",
+      w.status, w.greenScore ?? "", w.costNow ?? "", w.costScheduled ?? "", w.moneySaved ?? "",
+      w.co2NowG ?? "", w.co2ScheduledG ?? "", w.co2AvoidedG ?? "", w.baselineRegion || "", w.createdAt,
+    ].map(csvCell).join(","));
+  }
+  const body = lines.join("\n") + "\n";
+  const date = new Date().toISOString().slice(0, 10);
+  res.writeHead(200, {
+    "Content-Type": "text/csv; charset=utf-8",
+    "Content-Disposition": `attachment; filename="carbonshift-report-${date}.csv"`,
+    "Content-Length": Buffer.byteLength(body),
+  });
+  res.end(body);
 }
 
 async function apiExport(req, res, auth) {
@@ -563,22 +912,22 @@ async function apiExport(req, res, auth) {
 async function apiResetSample(req, res, auth) {
   const workloads = await readCollection("workloads");
   for (const [id, w] of Object.entries(workloads)) {
-    if (w.userId === auth.user.id && w.sample) delete workloads[id];
+    if (w.userId === auth.user.id && w.example) delete workloads[id];
   }
-  const samples = sampleWorkloads();
-  for (const s of samples) {
+  const examples = exampleWorkflows();
+  for (const s of examples) {
     s.userId = auth.user.id;
-    workloads[s.id] = addHistory(s, "created", "Sample workload added by reset");
+    workloads[s.id] = addHistory(s, "created", "Example workflow added by reset");
   }
   await writeCollection("workloads", workloads);
-  sendJson(res, 200, { ok: true, count: samples.length });
+  sendJson(res, 200, { ok: true, count: examples.length });
 }
 
 // --- Page rendering --------------------------------------------------------
 async function pageUser(req) {
-  const users = await readCollection("users");
-  const user = findUserBySession(users, parseCookies(req).cs_session);
-  if (!user) return { user: null, unreadCount: 0 };
+  const auth = await loadSessionUser(req);
+  if (!auth) return { user: null, unreadCount: 0 };
+  const { user } = auth;
   const alerts = await readCollection("alerts");
   const unreadCount = Object.values(alerts).filter((a) => a.userId === user.id && !a.read).length;
   return { user, unreadCount };
@@ -600,17 +949,32 @@ async function renderPage(req, res, pageKey, title, bodyFn, { authRequired = fal
 async function homeSnapshot() {
   try {
     const intensities = await currentIntensities();
+    const live = Object.entries(intensities.values).filter(([, v]) => v.source !== "unavailable");
+    const label = (v) => (v.source === "live-uk" ? "live UK grid data" : v.source === "live-fr" ? "live RTE \u00e9CO2mix data" : "live Electricity Maps data");
     const london = intensities.values["eu-west-2"];
-    const ireland = intensities.values["eu-west-1"];
-    const label = (v) => (v.source === "reference" ? "reference data" : v.source === "live-uk" ? "live UK grid data" : "live Electricity Maps data");
-    const note = intensities.liveAvailable
-      ? "Live grid data available — live values are labelled live."
-      : "Live data unavailable — showing reference data.";
-    return `<div class="snapshot-card"><span class="snapshot-label">London grid now</span><strong>${london.intensity} gCO₂/kWh</strong><span class="snapshot-src">${label(london)}</span></div>
-<div class="snapshot-card"><span class="snapshot-label">Ireland grid now</span><strong>${ireland.intensity} gCO₂/kWh</strong><span class="snapshot-src">${label(ireland)}</span></div>
-<div class="snapshot-card"><span class="snapshot-label">Greenest region now</span><strong>${Object.entries(intensities.values).sort((a, b) => a[1].intensity - b[1].intensity)[0][0]} · ${REGIONS[Object.entries(intensities.values).sort((a, b) => a[1].intensity - b[1].intensity)[0][0]].name}</strong><span class="snapshot-src">${note}</span></div>`;
+    const londonCard = london.source === "unavailable"
+      ? `<div class="snapshot-card"><span class="snapshot-label">London grid now</span><strong>Live data unavailable</strong><span class="snapshot-src">UK grid feed is down — scheduling is paused, never guessed.</span></div>`
+      : `<div class="snapshot-card"><span class="snapshot-label">London grid now</span><strong>${london.intensity} gCO₂/kWh</strong><span class="snapshot-src">${label(london)}</span></div>`;
+    const greenest = live.length
+      ? live.slice().sort((a, b) => a[1].intensity - b[1].intensity)[0]
+      : null;
+    const greenestCard = greenest
+      ? `<div class="snapshot-card"><span class="snapshot-label">Greenest region now</span><strong>${greenest[0]} · ${REGIONS[greenest[0]].name}</strong><span class="snapshot-src">${greenest[1].intensity} gCO₂/kWh · ${label(greenest[1])}</span></div>`
+      : `<div class="snapshot-card"><span class="snapshot-label">Greenest region now</span><strong>Live data unavailable</strong><span class="snapshot-src">No region has live grid data right now.</span></div>`;
+    const priceCard = (() => {
+      try {
+        const meta = priceTableMeta();
+        const date = new Date(meta.fetchedAt).toISOString().slice(0, 10);
+        return `<div class="snapshot-card"><span class="snapshot-label">Cloud prices</span><strong>Real AWS on-demand</strong><span class="snapshot-src">AWS Price List · fetched ${date}</span></div>`;
+      } catch {
+        return `<div class="snapshot-card"><span class="snapshot-label">Cloud prices</span><strong>Price table unavailable</strong><span class="snapshot-src">Real AWS prices could not be loaded.</span></div>`;
+      }
+    })();
+    return `${londonCard}
+${greenestCard}
+${priceCard}`;
   } catch {
-    return `<div class="snapshot-card"><span class="snapshot-label">Grid data</span><strong>Reference data</strong><span class="snapshot-src">Live data unavailable — showing reference data.</span></div>`;
+    return `<div class="snapshot-card"><span class="snapshot-label">Grid data</span><strong>Live data unavailable</strong><span class="snapshot-src">The grid data feed could not be reached — scheduling is paused, never guessed.</span></div>`;
   }
 }
 
@@ -630,7 +994,22 @@ async function serveStatic(req, res, pathname) {
 
 // --- Router ----------------------------------------------------------------
 export function createServer() {
-  return http.createServer(async (req, res) => {
+  // The dispatch is async; a bare `return apiXxx(...)` inside the handler
+  // would otherwise let a rejection escape the inner try/catch and crash
+  // the process (unhandled rejection). This outer catch turns any such
+  // rejection into a 500 instead of taking the server down.
+  return http.createServer((req, res) => {
+    handleRequest(req, res).catch((e) => {
+      console.error(e);
+      if (!res.headersSent) err(res, 500, "Server error");
+    });
+  });
+}
+
+async function handleRequest(req, res) {
+    // Security headers on every response.
+    const origWriteHead = res.writeHead.bind(res);
+    res.writeHead = (status, headers) => origWriteHead(status, { ...SECURITY_HEADERS, ...(headers || {}) });
     try {
       const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
       const pathname = url.pathname;
@@ -641,6 +1020,25 @@ export function createServer() {
       if (pathname === "/api/auth/signup" && method === "POST") return apiAuthSignup(req, res);
       if (pathname === "/api/auth/login" && method === "POST") return apiAuthLogin(req, res);
       if (pathname === "/api/auth/logout" && method === "POST") return apiAuthLogout(req, res);
+      // Contact form is public: visitors are not signed in. (It was inside
+      // the authenticated block before; logged-out submissions failed 401.)
+      if (pathname === "/api/contact" && method === "POST") {
+        const body = await readBody(req);
+        if (!body.name || !isValidEmail(body.email || "") || !body.message) return err(res, 400, "Name, a valid email, and a message are required");
+        // Messages are stored (operator inbox), not discarded — the form
+        // promises a reply, so the message must be retrievable.
+        const msg = { id: `msg_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`, name: String(body.name).slice(0, 120), email: String(body.email).slice(0, 120), message: String(body.message).slice(0, 5000), createdAt: new Date().toISOString() };
+        if (firebaseEnabled()) {
+          await fsCreatePublicDoc("messages", msg.id, msg);
+        } else {
+          // The collection starts as {} for a missing file — normalise to an array.
+          const stored = await readCollection("messages");
+          const messages = Array.isArray(stored) ? stored : [];
+          messages.push(msg);
+          await writeCollection("messages", messages);
+        }
+        return sendJson(res, 200, { ok: true });
+      }
 
       // Authenticated APIs
       if (pathname.startsWith("/api/")) {
@@ -649,6 +1047,7 @@ export function createServer() {
         if (pathname === "/api/auth/me" && method === "GET") return apiAuthMe(req, res, auth);
         if (pathname === "/api/auth/me" && method === "PUT") return apiProfileUpdate(req, res, auth);
         if (pathname === "/api/auth/change-password" && method === "POST") return apiAuthChangePassword(req, res);
+        if (pathname === "/api/auth/resend-verification" && method === "POST") return apiAuthResendVerification(req, res);
         if (pathname === "/api/auth/delete-account" && method === "POST") return apiAuthDeleteAccount(req, res);
         if (pathname === "/api/workloads" && method === "GET") return apiWorkloadsList(req, res, auth);
         if (pathname === "/api/workloads" && method === "POST") return apiWorkloadsCreate(req, res, auth);
@@ -658,12 +1057,11 @@ export function createServer() {
         if (pathname === "/api/alerts" && method === "GET") return apiAlertsList(req, res, auth);
         if (pathname === "/api/dashboard" && method === "GET") return apiDashboard(req, res, auth);
         if (pathname === "/api/export" && method === "GET") return apiExport(req, res, auth);
+        if (pathname === "/api/export.csv" && method === "GET") return apiExportCsv(req, res, auth);
+        if (pathname === "/api/audit" && method === "GET") return apiAuditList(req, res, auth);
+        if (pathname === "/api/org" && method === "GET") return apiOrgGet(req, res, auth);
+        if (pathname === "/api/org" && method === "PUT") return apiOrgPut(req, res, auth);
         if (pathname === "/api/settings/reset-sample" && method === "POST") return apiResetSample(req, res, auth);
-        if (pathname === "/api/contact" && method === "POST") {
-          const body = await readBody(req);
-          if (!body.name || !isValidEmail(body.email || "") || !body.message) return err(res, 400, "Name, a valid email, and a message are required");
-          return sendJson(res, 200, { ok: true });
-        }
         const wlMatch = pathname.match(/^\/api\/workloads\/([^/]+)(\/schedule|\/complete)?$/);
         if (wlMatch) {
           const [, id, action] = wlMatch;
@@ -680,7 +1078,7 @@ export function createServer() {
 
       // Static assets
       if (pathname === "/favicon.svg" || pathname === "/manifest.json" || pathname === "/sw.js" ||
-          pathname === "/style.css" || pathname === "/app.js" || pathname.startsWith("/icons/")) {
+          pathname === "/style.css" || pathname === "/app.js" || pathname === "/logo3d.js" || pathname.startsWith("/icons/")) {
         return serveStatic(req, res, pathname);
       }
 
@@ -715,11 +1113,13 @@ export function createServer() {
       console.error(e);
       if (!res.headersSent) err(res, e.status || 500, e.message || "Server error");
     }
-  });
 }
 
+const server = createServer();
+export default server;
+
 if (import.meta.url === `file://${process.argv[1]}`) {
-  createServer().listen(PORT, () => {
+  server.listen(PORT, () => {
     console.log(`CarbonShift v${VERSION} listening on http://localhost:${PORT} (storage: ${storageKind()})`);
   });
 }

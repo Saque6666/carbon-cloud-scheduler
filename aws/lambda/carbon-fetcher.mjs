@@ -11,13 +11,10 @@
 //
 // HONESTY RULE — this function never invents live data:
 //   * On any failure (network error, non-200 status, timeout, unexpected
-//     payload) it returns { "source": "reference", "reason": "<what failed>" }
-//     plus a static REFERENCE table that is explicitly labelled as reference
-//     values, not live readings. Callers must check `source` and show the
-//     user "live" vs "reference" accordingly.
-//   * The reference values are the same static table the app ships with
-//     (see ARCHITECTURE.md); they are a fallback for the demo, not a
-//     measurement.
+//     payload) it returns { "source": "unavailable", "reason": "<what failed>" }
+//     with an empty regions list. There is no reference table and no fallback
+//     to made-up numbers anywhere: callers must treat "unavailable" as
+//     "do not schedule", and say so to the user.
 //
 // A production deployment can swap the URL for Electricity Maps
 // (https://api.electricitymap.org — needs the ElectricityMapsApiKey
@@ -27,27 +24,14 @@ const CARBON_INTENSITY_URL =
   'https://api.carbonintensity.org.uk/regional/england';
 const FETCH_TIMEOUT_MS = 8000;
 
-// Static reference intensities (gCO2/kWh). NOT live data — used only when
-// the live API is unreachable, and always labelled source: "reference".
-const REFERENCE_REGIONS = [
-  { regionId: 'ap-south-1', name: 'Mumbai', intensityGPerKwh: 620 },
-  { regionId: 'eu-west-1', name: 'Ireland', intensityGPerKwh: 210 },
-  { regionId: 'us-east-1', name: 'N. Virginia', intensityGPerKwh: 380 },
-  { regionId: 'eu-west-2', name: 'London', intensityGPerKwh: 190 },
-  { regionId: 'ap-southeast-1', name: 'Singapore', intensityGPerKwh: 430 },
-];
-
-function referenceResponse(reason) {
+// No live data -> no data. This function never returns invented intensities.
+function unavailableResponse(reason) {
   return {
-    source: 'reference',
+    source: 'unavailable',
     reason,
     fetchedAt: new Date().toISOString(),
-    note: 'Live carbon data was unavailable; these are static reference values, not live readings.',
-    regions: REFERENCE_REGIONS.map((r) => ({
-      ...r,
-      index: 'reference',
-      generationMix: null,
-    })),
+    note: 'Live carbon data was unavailable. No regions are reported — callers must not schedule on invented numbers.',
+    regions: [],
   };
 }
 
@@ -67,13 +51,13 @@ export const handler = async () => {
       error?.name === 'AbortError'
         ? `live API request timed out after ${FETCH_TIMEOUT_MS}ms`
         : `live API request failed: ${error?.message ?? 'unknown network error'}`;
-    return referenceResponse(reason);
+    return unavailableResponse(reason);
   } finally {
     clearTimeout(timeout);
   }
 
   if (!response.ok) {
-    return referenceResponse(
+    return unavailableResponse(
       `live API returned HTTP ${response.status} ${response.statusText ?? ''}`.trim(),
     );
   }
@@ -82,14 +66,14 @@ export const handler = async () => {
   try {
     payload = await response.json();
   } catch {
-    return referenceResponse('live API returned a response that was not JSON.');
+    return unavailableResponse('live API returned a response that was not JSON.');
   }
 
   // UK API shape: { data: [ { regionid, shortname, data: [ { intensity:
   // { forecast, actual, index }, generationmix: [...] } ] } ] }
   const entries = payload?.data;
   if (!Array.isArray(entries) || entries.length === 0) {
-    return referenceResponse('live API returned no regional data.');
+    return unavailableResponse('live API returned no regional data.');
   }
 
   const regions = [];
@@ -112,7 +96,7 @@ export const handler = async () => {
   }
 
   if (regions.length === 0) {
-    return referenceResponse(
+    return unavailableResponse(
       'live API returned regional data with no usable intensity forecast.',
     );
   }

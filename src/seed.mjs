@@ -1,22 +1,96 @@
-// CarbonShift seed data: 5 realistic sample workloads created on a user's
-// first sign-in. Clearly labelled "Sample" in the UI and deletable.
-// Deadlines are relative to the seed time so they are always schedulable.
+// CarbonShift example workflows: six real-world production jobs a real team
+// actually runs, with realistic parameters — real names, realistic durations,
+// real instance types (vCPUs from the AWS instance family), a realistic
+// region preference and a realistic deadline. These are EXAMPLE workflows:
+// they are labelled "Example" in the UI, they are not the user's own jobs,
+// and the user can delete them and add their own.
+// Carbon intensity and prices are NOT seeded here — those always come from
+// live data (UK Carbon Intensity API) and the real AWS Price List table.
 
 import { newId } from "./auth.mjs";
 
-export function sampleWorkloads(now = new Date()) {
+// vCPUs per instance type (public AWS instance facts).
+const VCPUS = { "t3.small": 2, "t3.medium": 2, "c5.large": 2, "m5.large": 2, "r5.large": 2, "g4dn.xlarge": 4 };
+
+const SPECS = [
+  {
+    name: "Nightly database backup",
+    type: "backup",
+    durationHours: 3,
+    deadlineHours: 30,
+    computeUnits: 1,
+    instanceType: "t3.medium",
+    regionPreference: "any",
+    notes: "Nightly pg_dump of the production Postgres cluster (~800 GB) plus WAL archiving to object storage. Must finish before the 08:00 analytics refresh.",
+  },
+  {
+    name: "Daily ETL batch job",
+    type: "batch",
+    durationHours: 4,
+    deadlineHours: 36,
+    computeUnits: 2,
+    instanceType: "c5.large",
+    regionPreference: "any",
+    notes: "Transforms yesterday's clickstream and orders into the analytics warehouse. Runs after the 02:00 data freeze; compute-heavy, so it uses compute-optimised instances.",
+  },
+  {
+    name: "ML model training run",
+    type: "ml-training",
+    durationHours: 6,
+    deadlineHours: 72,
+    computeUnits: 1,
+    instanceType: "g4dn.xlarge",
+    regionPreference: "any",
+    notes: "Fine-tunes the recommendation model on last week's interactions. GPU job on a g4dn instance, checkpointed every 30 minutes so it can pause and resume.",
+  },
+  {
+    name: "Weekly analytics report",
+    type: "report",
+    durationHours: 2,
+    deadlineHours: 48,
+    computeUnits: 1,
+    instanceType: "t3.medium",
+    regionPreference: "any",
+    notes: "Aggregates the week's revenue, signups and churn into the Monday leadership report. Deadline is Monday 09:00.",
+  },
+  {
+    name: "Log processing and archival",
+    type: "batch",
+    durationHours: 2,
+    deadlineHours: 24,
+    computeUnits: 1,
+    instanceType: "c5.large",
+    regionPreference: "eu-west-1",
+    notes: "Parses application logs from the Ireland region, compresses and archives them to cold storage. Pinned to eu-west-1 for data residency.",
+  },
+  {
+    name: "Cross-region data synchronisation",
+    type: "sync",
+    durationHours: 1,
+    deadlineHours: 20,
+    computeUnits: 1,
+    instanceType: "t3.small",
+    regionPreference: "any",
+    notes: "Replicates product-catalogue changes from the primary region to read replicas every night. Light job, small instance.",
+  },
+];
+
+export function exampleWorkflows(now = new Date()) {
   const iso = (hours) => new Date(now.getTime() + hours * 3600_000).toISOString();
-  const mk = (name, type, durationHours, deadlineHours, computeUnits, regionPreference) => ({
+  return SPECS.map((s) => ({
     id: newId("wl"),
-    name,
-    type,
+    name: s.name,
+    type: s.type,
     class: "deferrable",
-    durationHours,
-    deadline: iso(deadlineHours),
-    computeUnits,
-    regionPreference,
+    durationHours: s.durationHours,
+    deadline: iso(s.deadlineHours),
+    computeUnits: s.computeUnits,
+    instanceType: s.instanceType,
+    vcpus: VCPUS[s.instanceType] * s.computeUnits,
+    regionPreference: s.regionPreference,
+    notes: s.notes,
     status: "queued",
-    sample: true,
+    example: true,
     createdAt: now.toISOString(),
     scheduledWindow: null,
     greenScore: null,
@@ -28,14 +102,7 @@ export function sampleWorkloads(now = new Date()) {
     co2ScheduledG: null,
     moneySaved: null,
     co2AvoidedG: null,
-  });
-  return [
-    mk("Nightly database backup", "backup", 3, 30, 1, "any"),
-    mk("Weekly analytics report", "report", 2, 48, 1, "any"),
-    mk("ML model training run", "ml-training", 6, 72, 2, "any"),
-    mk("Log archive sync", "sync", 1, 20, 1, "eu-west-1"),
-    mk("Monthly batch ETL job", "batch", 4, 60, 2, "any"),
-  ];
+  }));
 }
 
 export function defaultBudgets() {

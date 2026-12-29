@@ -73,8 +73,8 @@
    which fetches the UK Carbon Intensity API
    (`https://api.carbonintensity.org.uk/regional/england`, free, no key)
    with an 8-second timeout. On any failure it returns
-   `source: "reference"` with a reason and the static reference table —
-   it never presents reference values as live readings.
+   `source: "unavailable"` with a reason and an empty regions list —
+   it never invents numbers.
 5. **Watchdog.** Every 15 minutes EventBridge invokes the DeadlineChecker
    Lambda, which scans queued/scheduled workloads (via the `byStatus` GSI)
    and sorts them into breached / needs-rescheduling / ok. Breaches and
@@ -86,7 +86,7 @@
 In exactly one place: the scheduler engine. `lambda/scheduler.mjs` holds
 the ranking; `lambda/green-score.mjs` holds the underlying cost/energy/CO₂
 maths that the scheduler uses for every candidate window. The frontend
-ships the same engine code so the demo works without AWS, and the Lambda
+ships the same engine code so the app works without AWS, and the Lambda
 is the authoritative copy once the SAM stack is deployed. There is no
 second implementation to drift.
 
@@ -111,19 +111,18 @@ The highest Green Score wins; ties break to the lower cost, then the
 earlier start. Urgent workloads skip scoring entirely and run now in the
 allowed region with the lowest current intensity.
 
-## Region / price / intensity reference tables
+## Region and price tables (real AWS Price List data)
 
-Same numbers as the app engine. Prices are USD per compute-hour;
-intensities are gCO₂/kWh (typical values — the live API replaces the
-intensity column at runtime where available).
+The Lambda scheduler takes regions, prices and live intensities as **input**
+— it embeds no price or carbon table of its own. Prices come from the real
+AWS Price List bulk data (the same table the app ships in `src/prices.json`:
+six instance types × five regions, with source and fetch date recorded).
+Carbon intensities come only from live APIs (UK Carbon Intensity API for
+London, Electricity Maps elsewhere when a key is set). There is no static
+intensity table anywhere: a region with no live data is not scheduled.
 
-| Region ID | Name | Price/h (USD) | Reference intensity (gCO₂/kWh) |
-| --- | --- | --- | --- |
-| ap-south-1 | Mumbai | 0.048 | 620 |
-| eu-west-1 | Ireland | 0.052 | 210 |
-| us-east-1 | N. Virginia | 0.046 | 380 |
-| eu-west-2 | London | 0.058 | 190 |
-| ap-southeast-1 | Singapore | 0.055 | 430 |
+Regions: ap-south-1 (Mumbai), eu-west-1 (Ireland), us-east-1 (N. Virginia),
+eu-west-2 (London), ap-southeast-1 (Singapore).
 
 Energy constant: **0.4 kWh per compute-hour**.
 
@@ -140,4 +139,4 @@ Workload: "Nightly ETL Batch", deferrable, 4 hours, deadline
 - Savings: **$0.048** cheaper, **248 g CO₂ more** — the 50/50 weighting
   rewards the cheapest region; the cleanest window (London 02:00,
   192 g CO₂) scores only 50 because it is also the most expensive.
-  That trade-off is the point of the demo, not a defect.
+  That trade-off is the point of the product, not a defect.

@@ -1,5 +1,5 @@
 # CarbonShift — AWS SAM template
-# Carbon and Cost-Aware Cloud Workload Scheduling System (CCS336 mini project)
+# Carbon and Cost-Aware Cloud Workload Scheduling System (CarbonShift)
 #
 # Deploys, in one stack:
 #   * 4 Lambda functions (lambda/*.mjs) — GreenScore, Scheduler,
@@ -19,7 +19,7 @@ AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >-
   CarbonShift — Carbon and Cost-Aware Cloud Workload Scheduling System
-  (CCS336 mini project). API + Lambda + DynamoDB + Cognito + SNS.
+  API + Lambda + DynamoDB + Cognito + SNS.
 
 Parameters:
   AlertEmail:

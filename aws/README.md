@@ -6,7 +6,7 @@
 > Nothing here contains a secret, a key, an account ID or an ARN.
 
 CarbonShift is the **Carbon and Cost-Aware Cloud Workload Scheduling System**
-— Ace's CCS336 Cloud Services Management mini project. It scores every
+— a production carbon- and cost-aware cloud workload scheduling system. It scores every
 candidate hour and region with a Green Score, then schedules deferrable
 workloads where they cost least and emit least, while urgent workloads run
 immediately in the cleanest available region.
@@ -18,14 +18,14 @@ immediately in the cleanest available region.
 | `lambda/green-score.mjs` | Cost / energy / CO2 maths for one region + hour (`POST /score`). |
 | `lambda/scheduler.mjs` | The scheduling engine: Green Score ranking over all candidate windows (`POST /schedule`). |
 | `lambda/deadline-checker.mjs` | Flags breached deadlines and missed windows (`POST /deadlines`, also every 15 min). |
-| `lambda/carbon-fetcher.mjs` | Live UK grid carbon intensity; honest `reference` fallback when the API is down (`GET /carbon`). |
+| `lambda/carbon-fetcher.mjs` | Live UK grid carbon intensity; returns `source: "unavailable"` with no data when the API is down (`GET /carbon`). Never invents numbers. |
 | `lambda/test-event.json` | A real scheduler example with verified computed numbers (see below). |
 | `dynamodb/tables.json` | Definitions for the 5 DynamoDB tables. |
-| `dynamodb/seed.json` | 5 sample workloads, clearly marked `sample: true`. |
+| `dynamodb/seed.json` | 6 real-world example workflows (nightly backup, ETL, ML training, report, log archival, sync), marked `example: true`. |
 | `cognito/user-pool.json` | Cognito User Pool + Client configuration. |
 | `amplify.yml` | Amplify Hosting build spec for the frontend. |
 | `template.yaml` | AWS SAM template deploying everything above in one stack. |
-| `ARCHITECTURE.md` | Architecture diagram, data flow, Green Score formula, reference tables. |
+| `ARCHITECTURE.md` | Architecture diagram, data flow, Green Score formula, region and price tables. |
 
 ## Prerequisites
 
@@ -81,7 +81,7 @@ cheapest region (N. Virginia, $0.046/h) scores 1.0 on cost, and its carbon
 score (0.60) is enough to beat London 02:00, which scores 1.0 on carbon but
 0 on cost (Green Score 50). If carbon mattered more than cost, the weights
 in `scheduler.mjs` would change and London 02:00 (192 g CO₂) would win.
-Say this out loud in the demo — it shows you understand the trade-off.
+Say this out loud in the walkthrough — it shows you understand the trade-off.
 
 ## Step 2 — Deploy the backend with SAM
 
@@ -93,11 +93,11 @@ sam deploy --guided
 ```
 
 `--guided` asks you, once, for: stack name (suggested `carbonshift`), AWS
-region (suggested `ap-south-1` — Mumbai, closest to the demo data),
+region (suggested `ap-south-1` — Mumbai, closest to the example data),
 whether to confirm changes (yes), and values for the two parameters:
 
 - `AlertEmail` — your email for budget/deadline alerts (can be left empty).
-- `ElectricityMapsApiKey` — leave empty for the demo. The carbon-fetcher
+- `ElectricityMapsApiKey` — leave empty to use the UK API only. The carbon-fetcher
   uses the free, keyless UK Carbon Intensity API without it.
 
 Answer "yes" to saving the answers to `samconfig.toml` so later deploys are
@@ -110,7 +110,7 @@ note **ApiEndpoint**, **UserPoolId**, **UserPoolClientId** and **TopicArn**.
 # 1. The API answers (replace <API> with the ApiEndpoint output):
 curl -s "<API>/carbon"
 # Expect: {"source":"live-uk", ...} with real England intensity, or
-# {"source":"reference", "reason": ...} if the live API is unreachable.
+# {"source":"unavailable", "reason": ...} if the live API is unreachable.
 
 curl -s -X POST "<API>/score" -H 'Content-Type: application/json' \
   -d '{"region":"eu-west-2","hourISO":"2026-12-30T02:00:00Z","durationHours":4,"pricePerHour":0.058,"intensityGPerKwh":120}'
@@ -120,23 +120,23 @@ curl -s -X POST "<API>/score" -H 'Content-Type: application/json' \
 sam logs -n SchedulerFunction --stack-name carbonshift --tail
 ```
 
-## Step 3 — Load the sample data (optional, demo only)
+## Step 3 — Load the example workflows (optional)
 
 ```bash
 # One item at a time (seed.json is a list; use --item with each object):
 aws dynamodb put-item --table-name CarbonShift-Workloads \
-  --item '{"userId":{"S":"demo-user-001"},"workloadId":{"S":"wl-001"}, ... }'
+  --item '{"userId":{"S":"example-user-001"},"workloadId":{"S":"wl-001"}, ... }'
 ```
 
 Simpler: open `dynamodb/seed.json`, copy one item, and paste it into the
-DynamoDB console (Create item → JSON view). All five rows are marked
-`sample: true` and belong to the demo user `demo-user-001`. Never load
+DynamoDB console (Create item → JSON view). All six rows are marked
+`example: true` and belong to the example user `example-user-001`. Never load
 `seed.json` into a production table.
 
 ### Verify Step 3
 
-In the DynamoDB console, table `CarbonShift-Workloads` should show 5 items;
-query the `byDeadline` GSI for `demo-user-001` to see them in deadline order.
+In the DynamoDB console, table `CarbonShift-Workloads` should show 6 items;
+query the `byDeadline` GSI for `example-user-001` to see them in deadline order.
 
 ## Step 4 — Create the Cognito user pool (already in the SAM stack)
 
@@ -192,7 +192,7 @@ Only if you want worldwide live intensity instead of the UK-only free API:
    sam deploy --parameter-overrides ElectricityMapsApiKey='<PASTE_KEY_HERE>'
    ```
 3. `GET /carbon` should still return live data; if the key is wrong the
-   function returns `source: "reference"` with a reason — it never fakes a
+   function returns `source: "unavailable"` with a reason — it never fakes a
    live reading.
 
 ## Step 7 — Subscribe an email to the SNS topic
@@ -213,7 +213,7 @@ and check the email arrives and a row appears in `CarbonShift-Alerts`.
 ## How the Vercel deployment relates to the AWS deployment
 
 - **Vercel runs the live app now.** The CarbonShift frontend + Node server
-  is deployed on Vercel so it can be demoed immediately, with the Green
+  is deployed on Vercel so it can be shown immediately, with the Green
   Score computed by the same engine code that lives in `lambda/`.
 - **AWS is the production-grade backend the abstract describes.** SAM
   deploys the durable pieces Vercel does not provide: DynamoDB tables,
@@ -227,9 +227,9 @@ and check the email arrives and a row appears in `CarbonShift-Alerts`.
 ## Estimated free-tier costs
 
 All five tables are `PAY_PER_REQUEST` and all functions are small Node 20
-Lambdas, so a demo/evaluation workload stays inside the AWS free tier:
+Lambdas, so an evaluation workload stays inside the AWS free tier:
 
-| Service | Free tier | Expected demo usage | Expected cost |
+| Service | Free tier | Expected evaluation usage | Expected cost |
 | --- | --- | --- | --- |
 | Lambda | 1M requests + 400,000 GB-seconds / month | A few hundred invocations | $0 |
 | DynamoDB (on-demand) | 25 GB storage, 25 read + 25 write capacity units | A few hundred items | $0 |
@@ -241,15 +241,15 @@ Lambdas, so a demo/evaluation workload stays inside the AWS free tier:
 
 Beyond the free tier, one scheduled workload costs fractions of a cent
 (1 Lambda invoke + ~4 DynamoDB writes + 1 API call). Set a billing alarm
-in the AWS console (Billing → Budgets, $5) before the demo so there are no
+in the AWS console (Billing → Budgets, $5) before the evaluation so there are no
 surprises.
 
 ## Troubleshooting
 
 - `sam deploy` fails on IAM: your IAM user needs `AdministratorAccess` (or
   equivalent) for the first deploy; SAM creates roles, tables and policies.
-- `/carbon` returns `source: "reference"`: the live UK API is unreachable
-  from Lambda (or timed out after 8s). The app keeps working on reference
+- `/carbon` returns `source: "unavailable"`: the live UK API is unreachable
+  from Lambda (or timed out after 8s). Scheduling pauses until live data is back
   data and says so — check the `reason` field, then retry.
 - Scheduler returns `400 deadline is too soon`: the workload cannot finish
   before its deadline — raise the deadline or shorten the duration.
