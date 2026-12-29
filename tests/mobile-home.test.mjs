@@ -96,8 +96,8 @@ test("section images are fluid (width 100% in CSS) with explicit dimensions and 
     "section images must be fluid (width: 100%, height: auto)");
   for (const m of home.matchAll(/<img src="\/img\/([^"]+)" alt="([^"]*)" width="(\d+)" height="(\d+)"/g)) {
     assert.ok(m[2].length > 10, `${m[1]} needs a descriptive alt text`);
-    assert.equal(m[3], "1600", `${m[1]} must declare width 1600`);
-    assert.equal(m[4], "900", `${m[1]} must declare height 900`);
+    assert.equal(m[3], "1280", `${m[1]} must declare width 1280`);
+    assert.equal(m[4], "720", `${m[1]} must declare height 720`);
   }
 });
 

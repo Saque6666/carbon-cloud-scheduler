@@ -145,10 +145,10 @@ function measuredExampleChart() {
 
 // --- Homepage section figures (29 Dec redesign) ----------------------------
 // Every home section gets a visual. Generated illustrations live in /img/
-// (1600x900 webp, black/white/gold only); data visuals are inline SVG built
+// (1280x720 webp, black/white/gold only); data visuals are inline SVG built
 // from real figures, never invented numbers.
 function sectionFigure(src, alt, caption) {
-  return `<figure class="section-figure"><img src="${src}" alt="${esc(alt)}" width="1600" height="900" loading="lazy" decoding="async"><figcaption>${esc(caption)}</figcaption></figure>`;
+  return `<figure class="section-figure"><img src="${src}" alt="${esc(alt)}" width="1280" height="720" loading="lazy" decoding="async"><figcaption>${esc(caption)}</figcaption></figure>`;
 }
 
 // Illustrative 24-hour carbon-intensity curve (pricing section). Qualitative
