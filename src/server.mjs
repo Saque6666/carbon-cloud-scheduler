@@ -82,7 +82,7 @@ const MIME = {
   ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
   ".js": "text/javascript; charset=utf-8", ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon",
-  ".webmanifest": "application/manifest+json",
+  ".webmanifest": "application/manifest+json", ".webp": "image/webp",
 };
 
 // --- Carbon intensity cache (5 minutes) -----------------------------------
@@ -1514,12 +1514,12 @@ function redirect(res, location) {
   res.end();
 }
 
-async function renderPage(req, res, pageKey, title, bodyFn, { authRequired = false } = {}) {
+async function renderPage(req, res, pageKey, title, bodyFn, { authRequired = false, fullBleed = false } = {}) {
   const { user, unreadCount } = await pageUser(req);
   if (authRequired && !user) return redirect(res, "/login");
   if ((pageKey === "login" || pageKey === "signup" || pageKey === "forgot-password") && user) return redirect(res, "/overview");
   const body = typeof bodyFn === "function" ? bodyFn() : bodyFn;
-  sendHtml(res, 200, layout({ title, body, user, unreadCount, page: pageKey }));
+  sendHtml(res, 200, layout({ title, body, user, unreadCount, page: pageKey, fullBleed }));
 }
 
 async function homeSnapshot() {
@@ -1745,9 +1745,11 @@ async function handleRequest(req, res) {
         return await routeAuthedApi(req, res, auth, pathname, method, url);
       }
 
-      // Static assets (Strata brand SVGs are served for the light-theme header).
+      // Static assets (Strata brand SVGs are served for the light-theme header;
+      // /img/ holds the homepage section illustrations).
       if (pathname === "/favicon.svg" || pathname === "/manifest.json" || pathname === "/sw.js" ||
           pathname === "/style.css" || pathname === "/app.js" || pathname === "/logo3d.js" || pathname.startsWith("/icons/") ||
+          pathname.startsWith("/img/") ||
           pathname === "/logo-brand-strata-lockup-dark.svg" || pathname === "/logo-brand-strata-lockup-light.svg" ||
           pathname === "/logo-brand-strata-mark-dark.svg" || pathname === "/logo-brand-strata-mark-light.svg") {
         return await serveStatic(req, res, pathname);
@@ -1758,7 +1760,7 @@ async function handleRequest(req, res) {
       switch (pathname) {
         case "/":
           return await renderPage(req, res, "home", "Carbon-aware cloud workload scheduling",
-            pages.home(await homeSnapshot()));
+            pages.home(await homeSnapshot()), { fullBleed: true });
         case "/signup": return await renderPage(req, res, "signup", "Create account", pages.signup());
         case "/login": return await renderPage(req, res, "login", "Log in", pages.login());
         case "/forgot-password": return await renderPage(req, res, "forgot-password", "Reset your password", pages.forgotPassword());

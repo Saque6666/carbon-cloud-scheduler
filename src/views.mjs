@@ -143,6 +143,67 @@ function measuredExampleChart() {
 <p class="muted small">Measured example — ${m.durationHours}-hour ${m.instanceType} job, ${m.computeUnits} compute unit (engine test suite). Cost falls $${m.runNow.cost.toFixed(2)} → $${m.best.cost.toFixed(2)}; CO₂ falls ${m.runNow.co2G} g → ${m.best.co2G} g.</p></div>`;
 }
 
+// --- Homepage section figures (29 Dec redesign) ----------------------------
+// Every home section gets a visual. Generated illustrations live in /img/
+// (1600x900 webp, black/white/gold only); data visuals are inline SVG built
+// from real figures, never invented numbers.
+function sectionFigure(src, alt, caption) {
+  return `<figure class="section-figure"><img src="${src}" alt="${esc(alt)}" width="1600" height="900" loading="lazy" decoding="async"><figcaption>${esc(caption)}</figcaption></figure>`;
+}
+
+// Illustrative 24-hour carbon-intensity curve (pricing section). Qualitative
+// only — no numbers on the axis, labelled illustrative — because the page's
+// own copy says intensity dips around midday and peaks in the evening.
+function dayCurveFigure() {
+  return `<figure class="section-figure"><div class="chart"><svg viewBox="0 0 520 200" role="img" aria-label="Illustrative daily carbon intensity pattern: low around midday, high in the evening">
+<line x1="40" y1="20" x2="40" y2="170" stroke="#DDD6C2" stroke-width="1"/><line x1="40" y1="170" x2="510" y2="170" stroke="#DDD6C2" stroke-width="1"/>
+<path d="M 40 80 C 120 78 170 120 230 148 C 270 166 300 158 330 130 C 360 102 380 70 400 66 C 430 62 470 78 510 96" fill="none" stroke="#C9A227" stroke-width="2.5"/>
+<path d="M 40 80 C 120 78 170 120 230 148 C 270 166 300 158 330 130 C 360 102 380 70 400 66 C 430 62 470 78 510 96 L 510 170 L 40 170 Z" fill="#C9A227" fill-opacity="0.12"/>
+<circle cx="285" cy="157" r="4.5" fill="#1A1A1A"/><text x="285" y="190" font-size="11" fill="#1A1A1A" text-anchor="middle">12:00 · midday low</text>
+<circle cx="400" cy="66" r="4.5" fill="#1A1A1A"/><text x="400" y="48" font-size="11" fill="#1A1A1A" text-anchor="middle">18:00 · evening peak</text>
+<text x="40" y="195" font-size="11" fill="#5F5E58">00:00</text><text x="505" y="195" font-size="11" fill="#5F5E58" text-anchor="end">24:00</text>
+</svg></div><figcaption>Illustrative daily pattern — carbon intensity typically dips around midday with solar generation and peaks in the evening. This is a pattern, not live data; live values are on your Overview page.</figcaption></figure>`;
+}
+
+// Green Score diagram (score section): the measured example's real
+// components — cost 58/100, carbon 12/100 — averaging to Green Score 35.
+function greenScoreDiagram() {
+  const m = MEASURED_EXAMPLE;
+  const barW = 300;
+  const costW = (m.costScore / 100) * barW;
+  const carbonW = (m.carbonScore / 100) * barW;
+  return `<figure class="section-figure"><div class="chart"><svg viewBox="0 0 520 150" role="img" aria-label="Green Score 35: cost improvement 58 out of 100 and carbon improvement 12 out of 100, averaged">
+<text x="0" y="22" font-size="13" fill="#1A1A1A">Cost improvement</text><rect x="0" y="30" width="${barW}" height="18" rx="2" fill="#EEEEEC"/><rect x="0" y="30" width="${costW.toFixed(0)}" height="18" rx="2" fill="#1A1A1A"/><text x="${(barW + 10).toFixed(0)}" y="44" font-size="13" font-weight="700" fill="#1A1A1A">${m.costScore}/100</text>
+<text x="0" y="76" font-size="13" fill="#1A1A1A">Carbon improvement</text><rect x="0" y="84" width="${barW}" height="18" rx="2" fill="#EEEEEC"/><rect x="0" y="84" width="${carbonW.toFixed(0)}" height="18" rx="2" fill="#C9A227"/><text x="${(barW + 10).toFixed(0)}" y="98" font-size="13" font-weight="700" fill="#1A1A1A">${m.carbonScore}/100</text>
+<line x1="0" y1="118" x2="520" y2="118" stroke="#DDD6C2" stroke-width="1"/>
+<text x="0" y="142" font-size="14" font-weight="700" fill="#1A1A1A">Green Score ${m.greenScore} = (${m.costScore} + ${m.carbonScore}) ÷ 2</text>
+</svg></div><figcaption>The measured example's Green Score, built from its two real components — 58% cheaper, 12% cleaner. Every workload page shows both components next to the score.</figcaption></figure>`;
+}
+
+// The six example workflows (src/seed.mjs), as a figure for the "Who" section.
+const EXAMPLE_WORKFLOWS = [
+  "Nightly database backup",
+  "Daily ETL batch job",
+  "ML model training run",
+  "Weekly analytics report",
+  "Log processing and archival",
+  "Cross-region data synchronisation",
+];
+function exampleWorkflowsFigure() {
+  const items = EXAMPLE_WORKFLOWS.map((w) => `<li><span class="chip-dot" aria-hidden="true"></span>${esc(w)}</li>`).join("");
+  return `<div class="figure-panel"><h3>Six deferrable jobs teams already run</h3>
+<ul class="workload-chips">${items}</ul>
+<p class="muted small">Example workflows — labelled “Example” in the app, ready to schedule or delete. Your own workloads join them in Explorer.</p></div>`;
+}
+
+// Methodology excerpt (real content) as a figure for the FAQ section.
+function methodologyFigure() {
+  return `<div class="figure-panel"><h3>From the Methodology page</h3>
+<p class="sci-formula">SCI = (E × I + M) / R</p>
+<p>Software Carbon Intensity, ISO/IEC 21031:2024 — energy × carbon intensity + embodied carbon, per functional unit (per job). Reported in gCO₂e per job, so a single job's figure can be re-performed from the export alone.</p>
+<p><a href="/methodology">Read the full methodology</a></p></div>`;
+}
+
 // Workflow stage 1 panel: the real data sources, with real coverage counts
 // computed from the engine's own tables — never hand-written.
 function measurePanel() {
@@ -225,10 +286,12 @@ function footer() {
 </div></footer>`;
 }
 
-export function layout({ title, body, user = null, unreadCount = 0, page = "", description = "" }) {
+export function layout({ title, body, user = null, unreadCount = 0, page = "", description = "", fullBleed = false }) {
+  // fullBleed (home page only): <main> has no .wrap — each home section is
+  // full-bleed with its own background and its own inner .wrap.
   const main = user
     ? `<div class="app-shell">${sidebar(user, unreadCount, page)}<div class="app-main"><main class="content">${body}</main>${footer()}</div></div>`
-    : `${publicHeader(page)}<main class="wrap">${body}</main>${footer()}`;
+    : `${publicHeader(page)}<main${fullBleed ? "" : ' class="wrap"'}>${body}</main>${footer()}`;
   return `<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title} · CarbonShift</title><meta name="description" content="${description || "CarbonShift schedules cloud workloads when electricity is cheapest and cleanest."}">
@@ -297,7 +360,8 @@ ${zeroNote}
 
 const pageFns = {
   home: (snapshot) => `
-<section class="hero hero-centred" id="top">
+<section class="home-section home-section--white home-section--hero" id="top"><div class="wrap">
+<section class="hero hero-centred">
 <p class="eyebrow">Carbon &amp; cost-aware cloud scheduling</p>
 <h1>Run cloud work when the grid is <span class="gold">cleanest</span> and <span class="gold">cheapest</span>.</h1>
 <p class="hero-outcome"><strong>$0.21 saved · 60 g CO₂ avoided</strong> on a 3-hour job — 58% cheaper, 12% cleaner. <span class="muted">Measured example, engine test suite.</span></p>
@@ -308,11 +372,15 @@ const pageFns = {
 <div class="hero-live" id="live-snapshot">${snapshot}</div>
 ${measuredExampleStrip()}
 </div></section>
+</div></section>
+<section class="home-section home-section--stone home-section--band" aria-label="Standards and data sources"><div class="wrap">
 <section class="trust-strip" aria-label="Standards and data sources">
 <p class="trust-label">Built on open standards and live public data:</p>
 <ul class="trust-badges"><li>GHG Protocol</li><li>SCI · ISO/IEC 21031:2024</li><li>FOCUS 1.4</li><li>NESO</li><li>RTE éCO2mix</li></ul>
 </section>
-<section id="how" class="section"><h2>How it works — four stages, every step shown</h2>
+</div></section>
+<section id="how" class="home-section home-section--ivory"><div class="wrap"><h2>How it works — four stages, every step shown</h2>
+${sectionFigure("/img/home-grid.webp", "Clean energy grid — golden sun, wind turbines, city skyline and power lines in black, white and gold", "The grid CarbonShift reads — live intensity from NESO for London and RTE éCO2mix for Paris, refreshed every 5 minutes.")}
 <div class="wf-row">
 <div class="wf-text"><h3>1 · Measure — live cost and carbon for every region</h3>
 <ul class="wf-bullets">
@@ -348,8 +416,9 @@ ${measuredExampleStrip()}
 <li>Exports are CSV on every table; reconciliation compares CarbonShift totals with the provider-reported figure.</li>
 </ul></div>
 <div class="wf-panel">${auditPanel()}</div>
-</div></section>
-<section id="proof" class="section"><h2>Proven with named standards, not vague claims</h2>
+</div></div></section>
+<section id="proof" class="home-section home-section--white"><div class="wrap"><h2>Proven with named standards, not vague claims</h2>
+${sectionFigure("/img/home-globe.webp", "World map with gold markers over London and Paris", "Live grid feeds in Europe — London (NESO) and Paris (RTE éCO2mix). Pricing covers 11 AWS regions; a region with no live grid data is never scheduled on invented numbers.")}
 <div class="cards-3">
 <div class="card"><h3>GHG Protocol</h3><p>Cloud emissions are reported as Scope 3, location-based (LBM) or market-based (MBM) — labelled on every figure, never mixed in one number.</p></div>
 <div class="card"><h3>SCI · ISO/IEC 21031:2024</h3><p>Software Carbon Intensity, SCI = (E × I + M) / R, reported in gCO₂e per job, so a single job's figure can be re-performed from the export alone.</p></div>
@@ -364,24 +433,28 @@ ${measuredExampleStrip()}
 <div class="coverage-stat"><strong>2</strong><span>built-in live grid feeds — London &amp; Paris</span></div>
 <div class="coverage-stat"><strong>48 h</strong><span>London forecast horizon</span></div>
 </div>
-<p class="muted small">Coverage figures are computed from the engine's own region and instance tables and the live feeds on this page — no coverage is claimed that the data does not support.</p></section>
-<section id="pricing" class="section"><h2>Real AWS pricing &amp; live carbon data</h2>
+<p class="muted small">Coverage figures are computed from the engine's own region and instance tables and the live feeds on this page — no coverage is claimed that the data does not support.</p></div></section>
+<section id="pricing" class="home-section home-section--gold"><div class="wrap"><h2>Real AWS pricing &amp; live carbon data</h2>
 ${priceTableSection()}
-<p class="muted small">Carbon intensity varies through the day — it dips around midday with solar generation and peaks in the evening — so the same job can cost very different amounts of CO₂ depending on when it runs. CarbonShift reads that live, every five minutes, from the UK Carbon Intensity API for London (and from Electricity Maps for other regions when a key is configured).</p></section>
-<section id="score" class="section"><h2>How the Green Score works</h2>
+${dayCurveFigure()}
+<p class="muted small">Carbon intensity varies through the day — it dips around midday with solar generation and peaks in the evening — so the same job can cost very different amounts of CO₂ depending on when it runs. CarbonShift reads that live, every five minutes, from the UK Carbon Intensity API for London (and from Electricity Maps for other regions when a key is configured).</p></div></section>
+<section id="score" class="home-section home-section--stone"><div class="wrap"><h2>How the Green Score works</h2>
+${greenScoreDiagram()}
 <div class="explain"><h3>A secondary, explained composite — not the headline</h3>
 <p>Every candidate window gets a Green Score from 0 to 100 — <strong>${GREEN_SCORE_FORMULA}</strong>. So a score of 0 means scheduling gains nothing over running the job now, and a score of 100 would mean free and zero-carbon (the theoretical maximum — never reached in practice). The score and the savings shown next to it always agree, because they measure the same thing against the same baseline: running the job now in your default region (or, when that region has no live grid data, in the live region where running now is cheapest). Ties break to the lower cost, then the lower CO₂, then the earliest start. Every workload page shows the two components next to the score, so no number is a black box.</p>
-<p><strong>Cost</strong> = duration × compute units × the real AWS on-demand price for the instance type in that region (AWS Price List — fetch date shown in the table above). <strong>CO₂</strong> = duration × compute units × 0.4 kWh per compute-hour × the live grid carbon intensity at that hour (UK Carbon Intensity API 48-hour forecast for London; Electricity Maps elsewhere when a key is set). <strong>Before/after</strong> compares the chosen window with running the job now in your default region — or, when that region has no live data, in the live region where running now is cheapest. The full formula and the trade-offs are in <a href="/methodology">Methodology</a> and in the repo's <code>docs/ALGORITHM.md</code>.</p></div></section>
-<section id="tour" class="section"><h2>Take the two-minute tour</h2>
+<p><strong>Cost</strong> = duration × compute units × the real AWS on-demand price for the instance type in that region (AWS Price List — fetch date shown in the table above). <strong>CO₂</strong> = duration × compute units × 0.4 kWh per compute-hour × the live grid carbon intensity at that hour (UK Carbon Intensity API 48-hour forecast for London; Electricity Maps elsewhere when a key is set). <strong>Before/after</strong> compares the chosen window with running the job now in your default region — or, when that region has no live data, in the live region where running now is cheapest. The full formula and the trade-offs are in <a href="/methodology">Methodology</a> and in the repo's <code>docs/ALGORITHM.md</code>.</p></div></div></section>
+<section id="tour" class="home-section home-section--ivory"><div class="wrap"><h2>Take the two-minute tour</h2>
+${sectionFigure("/img/home-dashboard.webp", "CarbonShift dashboard — charts, a scheduling timeline with one gold window highlighted, and stat cards", "Your first schedule, in the app — every window ranked, the saving stated before you accept it.")}
 <div class="cards-3">
 <div class="card"><h3>1 · Create an account</h3><p>Sign up in seconds — no card required. Six realistic example workflows (nightly backup, ETL batch, ML training, weekly report, log processing, data sync) are already there, labelled “Example”, ready to schedule or delete.</p></div>
 <div class="card"><h3>2 · Pick a workload</h3><p>Open any workload to see every feasible window before its deadline, ranked by Green Score — with the cheapest window, the greenest window, and the chosen window shown side by side, each with its real cost and CO₂.</p></div>
 <div class="card"><h3>3 · Schedule and verify</h3><p>Schedule it and the Overview shows the before-and-after cost and CO₂, the daily cost and carbon-avoided charts, your budget usage, and an audit entry for the decision. Everything traces to the live data source named on the page.</p></div>
-</div></section>
-<section id="who" class="section"><h2>Who CarbonShift is for</h2>
-<p class="lede">Platform engineering, SRE, FinOps and sustainability teams that run deferrable cloud work at scale — nightly backups, ETL batches, reports, ML training — and want each job's cost and carbon stated plainly before it runs.</p></section>
-<section id="faq" class="section"><h2>Questions, answered</h2>
-<div class="faq-list">
+</div></div></section>
+<section id="who" class="home-section home-section--white"><div class="wrap"><h2>Who CarbonShift is for</h2>
+<div class="split-2"><p class="lede">Platform engineering, SRE, FinOps and sustainability teams that run deferrable cloud work at scale — nightly backups, ETL batches, reports, ML training — and want each job's cost and carbon stated plainly before it runs.</p>
+${exampleWorkflowsFigure()}</div></div></section>
+<section id="faq" class="home-section home-section--stone"><div class="wrap"><h2>Questions, answered</h2>
+<div class="split-2"><div class="faq-list">
 <details><summary>What work can CarbonShift schedule?</summary>
 <p>Any deferrable work with a deadline — backups, reports, batch jobs, ETL, ML training, log processing, data sync. You give the job, its duration, its compute units and its deadline; the engine finds the cheapest, lowest-carbon window before it. Urgent work is different: it runs immediately, in the lowest-carbon region available, with no waiting.</p></details>
 <details><summary>Does CarbonShift work outside the UK and France?</summary>
@@ -390,8 +463,10 @@ ${priceTableSection()}
 <p>Yes. Every scheduling decision is written to the audit log with the methodology version that produced it; every figure states its basis (location- vs market-based, average vs marginal, whether embodied carbon is included); exports are CSV on every table; and reconciliation compares CarbonShift totals with the provider-reported figure. When a factor source is corrected, affected figures are restated and the restatement is recorded.</p></details>
 <details><summary>How is CarbonShift different from a carbon dashboard?</summary>
 <p>A dashboard measures and reports. CarbonShift executes: it picks a specific start time for a specific job, states the $ saved and kgCO₂e saved against running now, guarantees the deadline, names the fallback if the forecast fails, and then verifies the actual saving against the forecast. Measurement is the input; the scheduled window is the product.</p></details>
-</div></section>
-<section id="get-started" class="section cta-band"><h2>Start scheduling — here's what happens next</h2>
+</div>
+${methodologyFigure()}</div></div></section>
+<section id="get-started" class="home-section home-section--dark"><div class="wrap"><h2>Start scheduling — here's what happens next</h2>
+${sectionFigure("/img/home-night.webp", "City skyline at night with power lines and a gold moon — the grid at its quietest hours", "Night is when the grid is often cleanest — and when your backups, reports and batch jobs can run.")}
 <ol class="steps">
 <li><strong>Create a free account</strong> — no card required. Six example workloads are already there, labelled “Example”.</li>
 <li><strong>Add your first workload</strong> — what it is, how long it runs, its deadline. Deferrable jobs get scheduled; urgent jobs run now.</li>
@@ -408,7 +483,7 @@ ${priceTableSection()}
 <p class="form-ok" id="home-contact-ok" hidden>Thanks — your message has been noted. We will get back to you by email.</p>
 <p class="form-error" id="home-contact-error" hidden></p>
 </form>
-<p class="muted small">Or skip the form — <a href="/signup">create a free account</a> and schedule your first workload in seconds.</p></section>`,
+<p class="muted small">Or skip the form — <a href="/signup">create a free account</a> and schedule your first workload in seconds.</p></div></section>`,
 
   signup: (error = "") => `
 <section class="auth-page"><div class="auth-card">

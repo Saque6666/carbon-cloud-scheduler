@@ -12,6 +12,7 @@
   --gold: #c9a227;
   --gold-dark: #8a6d1f;
   --gold-soft: #faf3d9;
+  --ivory: #faf7ef;
   --muted: #5f5e58;
   --line: #ddd6c2;
   --line-2: #e9e5d8;
@@ -32,6 +33,10 @@ body {
 }
 a { color: var(--ink); text-decoration: underline; text-decoration-color: var(--gold); text-underline-offset: 3px; }
 a:hover { color: var(--gold-dark); }
+/* Long unbroken strings (e.g. the AWS Price List URL on the home page)
+   overflowed their container at 390px — break them instead. */
+p, li, td, th, summary, figcaption { overflow-wrap: break-word; }
+code { overflow-wrap: anywhere; }
 h1, h2, h3 { line-height: 1.2; margin: 0 0 0.5em; }
 h1 { font-size: 1.7rem; } h2 { font-size: 1.25rem; } h3 { font-size: 1.05rem; }
 .gold { color: var(--gold-dark); }
@@ -161,6 +166,44 @@ main.wrap { padding-top: 28px; padding-bottom: 64px; min-height: 60vh; }
 .steps li { counter-increment: step; background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px 14px 52px; position: relative; }
 .steps li::before { content: counter(step); position: absolute; left: 14px; top: 12px; width: 26px; height: 26px; border-radius: 50%; background: var(--gold); color: var(--ink); font-weight: 700; text-align: center; line-height: 26px; font-size: 0.9rem; }
 #get-started .form-grid { margin-top: 16px; }
+
+/* Homepage sections — full-bleed, one background each (29 Dec redesign):
+   white → stone → ivory → white → pale gold → stone → ivory → white →
+   stone → deep black conversion band. Gold stays the single accent. */
+.home-section { padding: 56px 0; }
+.home-section--white { background: var(--paper); }
+.home-section--stone { background: var(--paper-2); }
+.home-section--ivory { background: var(--ivory); }
+.home-section--gold { background: var(--gold-soft); }
+.home-section--dark { background: var(--ink); color: #f5f2ea; }
+.home-section--hero { padding-top: 24px; }
+.home-section--hero .hero-centred { padding-top: 8px; }
+.home-section--band { padding: 28px 0; }
+.home-section--band .trust-strip { margin: 0; border: 0; padding: 0; }
+/* Keep section headings clear of the sticky header when jumping to anchors. */
+.home-section[id] { scroll-margin-top: 120px; }
+.home-section--dark h1, .home-section--dark h2, .home-section--dark h3 { color: #fff; }
+.home-section--dark .muted { color: #cfc9b8; }
+.home-section--dark .lede { color: #e8e2d2; }
+.home-section--dark a { color: #e9c766; }
+.home-section--dark a:hover { color: #f4d97e; }
+.home-section--dark .steps li { background: #26251f; border-color: #4a4636; color: #f5f2ea; }
+.home-section--dark .form-grid label { color: #f5f2ea; }
+.home-section--dark .section-figure figcaption { color: #cfc9b8; }
+.home-section--dark .section-figure img, .home-section--dark .section-figure .chart { border-color: #4a4636; }
+
+/* Section figures — one visual per home section. */
+.section-figure { margin: 28px 0 8px; }
+.section-figure img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--paper); }
+.section-figure .chart { background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; }
+.section-figure figcaption { font-size: 0.85rem; color: var(--muted); margin-top: 8px; }
+.split-2 { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 28px; align-items: start; }
+.figure-panel { background: var(--paper); border: 1px solid var(--line); border-top: 3px solid var(--gold); border-radius: var(--radius); padding: 18px 20px; }
+.figure-panel h3 { margin-bottom: 10px; }
+.sci-formula { font-size: 1.3rem; font-weight: 700; color: var(--gold-dark); margin: 4px 0 10px; }
+.workload-chips { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.workload-chips li { display: flex; gap: 10px; align-items: center; background: var(--paper-2); border: 1px solid var(--line-2); border-radius: var(--radius); padding: 9px 12px; font-size: 0.95rem; }
+.workload-chips .chip-dot { flex: 0 0 auto; width: 9px; height: 9px; border-radius: 50%; background: var(--gold); }
 
 /* KPI fact boxes (Overview top row) */
 .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0; border: 1px solid var(--line); margin: 20px 0; }
@@ -341,4 +384,50 @@ body.has-install-banner { padding-bottom: 84px; }
   .footer-grid { grid-template-columns: 1fr; }
   .kpi-box { border-right: 0; border-bottom: 1px solid var(--line); }
   .kpi-box:last-child { border-bottom: 0; }
+}
+
+/* --- Mobile fixes (29 Dec audit, by code inspection at 390px) -------------
+   The header and anchor bar were desktop-first: at 390px the wrapped nav
+   links and wrapped anchors pinned ~240px of sticky chrome over the
+   content, the install banner wrapped taller than its 84px clearance and
+   could overlap the footer, inputs under 16px made iOS Safari zoom on
+   focus, and side-nav links were 37px tap targets. */
+@media (max-width: 820px) {
+  /* Header + anchor bar become single horizontally scrollable rows, so the
+     sticky header stays compact (~3 rows) instead of wrapping into 5+. */
+  .main-nav { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+  .main-nav::-webkit-scrollbar { display: none; }
+  .main-nav a { flex: 0 0 auto; }
+  .anchor-inner { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+  .anchor-inner::-webkit-scrollbar { display: none; }
+  .anchor-bar a { flex: 0 0 auto; min-height: 44px; }
+  /* App side nav: one scrollable row, 44px tap targets. */
+  .side-nav { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .side-nav a { flex: 0 0 auto; min-height: 44px; display: inline-flex; align-items: center; padding: 8px 14px; }
+  /* iOS Safari zooms any input under 16px on focus. */
+  .form-grid input, .form-grid select, .form-grid textarea,
+  .filter-bar input, .filter-bar select,
+  .auth-card input, .auth-card select { font-size: 16px; }
+  .split-2 { grid-template-columns: 1fr; }
+  .home-section[id] { scroll-margin-top: 160px; }
+}
+@media (max-width: 520px) {
+  .wrap { padding: 0 16px; }
+  .home-section { padding: 40px 0; }
+  .home-section--band { padding: 22px 0; }
+  .hero-centred { padding-top: 16px; }
+  .hero-centred h1 { font-size: 1.75rem; }
+  .hero-outcome { font-size: 1.05rem; }
+  .hero-panel { padding: 16px; }
+  .hero-cta { flex-direction: column; align-items: stretch; }
+  .hero-cta .btn, .hero-cta .anchor-quiet { width: 100%; }
+  .auth-card { padding: 24px 18px; }
+  .content { padding: 16px 12px 40px; }
+  .modal-card { padding: 16px; }
+  .filter-bar { flex-direction: column; align-items: stretch; }
+  .filter-bar label { width: 100%; }
+  /* At 390px the install banner wraps to ~3 lines, taller than the 84px
+     clearance — give the page bottom room and let the banner span the width. */
+  .install-banner { left: 8px; right: 8px; transform: none; max-width: none; }
+  body.has-install-banner { padding-bottom: 170px; }
 }
