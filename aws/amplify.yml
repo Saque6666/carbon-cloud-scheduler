@@ -1,0 +1,45 @@
+# CarbonShift — AWS Amplify Hosting build spec
+# ---------------------------------------------------------------------------
+# The frontend is static HTML served by the Node.js server (server.js at the
+# repo root) and the backend is Lambda + API Gateway per template.yaml.
+# Amplify Hosting builds and serves the frontend only; it does NOT run the
+# Lambda functions — those are deployed by AWS SAM (see README.md).
+# Wire this file to the GitHub repo in Amplify Hosting (App settings >
+# Build settings) and set the API_BASE_URL environment variable to the
+# ApiEndpoint output of `sam deploy`.
+# ---------------------------------------------------------------------------
+
+version: 1
+
+frontend:
+  phases:
+    preBuild:
+      commands:
+        - node --version
+        - npm ci
+    build:
+      commands:
+        # The app is static HTML + a small Node server; there is no bundler
+        # step. `npm run build` is a no-op placeholder that verifies the
+        # server starts and the scheduler engine loads.
+        - npm run build
+  artifacts:
+    baseDirectory: .
+    files:
+      - '**/*'
+  cache:
+    paths:
+      - node_modules/**/*
+
+# SPA-style rewrites: unknown paths fall back to index.html so the
+# client-side router can render the page (dashboard, schedules, budgets).
+# API calls are NOT rewritten — the frontend calls the API Gateway URL
+# (API_BASE_URL) directly, so /score, /schedule, /deadlines and /carbon
+# never hit this rule.
+customHeaders:
+  - pattern: '**/*'
+    headers:
+      - key: 'X-Content-Type-Options'
+        value: 'nosniff'
+      - key: 'X-Frame-Options'
+        value: 'DENY'

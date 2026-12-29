@@ -1,0 +1,331 @@
+# CarbonShift — AWS SAM template
+# Carbon and Cost-Aware Cloud Workload Scheduling System (CCS336 mini project)
+#
+# Deploys, in one stack:
+#   * 4 Lambda functions (lambda/*.mjs) — GreenScore, Scheduler,
+#     DeadlineChecker, CarbonFetcher
+#   * 5 DynamoDB tables (matching dynamodb/tables.json)
+#   * 1 Cognito User Pool + 1 User Pool Client (matching cognito/user-pool.json)
+#   * 1 SNS topic (BudgetAlerts) with an email subscription
+#   * 1 API Gateway HTTP API with /score, /schedule, /deadlines, /carbon
+#   * 1 EventBridge rule running the deadline-checker every 15 minutes
+#
+# Nothing in this template contains a secret, a key, an account ID or an ARN.
+# Deploy it with `sam build && sam deploy --guided` (see README.md).
+# The ElectricityMapsApiKey parameter is optional and defaults to empty:
+# the carbon-fetcher works without it (UK Carbon Intensity API, no key).
+
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  CarbonShift — Carbon and Cost-Aware Cloud Workload Scheduling System
+  (CCS336 mini project). API + Lambda + DynamoDB + Cognito + SNS.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: >-
+      Email address that receives budget and deadline alerts from the SNS
+      topic. Leave empty to skip the subscription (you can add it later in
+      the SNS console); the owner must confirm the subscription email.
+  ElectricityMapsApiKey:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: >-
+      Optional API key for Electricity Maps (https://api.electricitymap.org).
+      Leave empty for the demo — the carbon-fetcher uses the free,
+      keyless UK Carbon Intensity API instead. Never commit a real key here.
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Timeout: 30
+    MemorySize: 256
+    Environment:
+      Variables:
+        WORKLOADS_TABLE: !Ref WorkloadsTable
+        SCHEDULES_TABLE: !Ref SchedulesTable
+        BUDGETS_TABLE: !Ref BudgetsTable
+        ALERTS_TABLE: !Ref AlertsTable
+        USERS_TABLE: !Ref UsersTable
+        ALERTS_TOPIC_ARN: !Ref BudgetAlertsTopic
+        ELECTRICITY_MAPS_API_KEY: !Ref ElectricityMapsApiKey
+
+Resources:
+  # ---------------------------------------------------------------- Lambda
+  GreenScoreFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/
+      Handler: green-score.handler
+      Description: Computes cost, energy and CO2 for one region/hour window.
+      # Needs no AWS permissions at all: pure maths, no DynamoDB/SNS access.
+      Policies: []
+      Events:
+        ScoreRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref CarbonShiftApi
+            Path: /score
+            Method: POST
+
+  SchedulerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/
+      Handler: scheduler.handler
+      Description: Picks the best hour/region for a workload by Green Score.
+      Policies:
+        # Least privilege: reads and writes only the two tables it needs.
+        - DynamoDBCrudPolicy:
+            TableName: !Ref WorkloadsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SchedulesTable
+      Events:
+        ScheduleRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref CarbonShiftApi
+            Path: /schedule
+            Method: POST
+
+  DeadlineCheckerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/
+      Handler: deadline-checker.handler
+      Description: Flags breached deadlines and missed scheduling windows.
+      Policies:
+        # Least privilege: reads workloads, writes the alert audit log,
+        # and publishes to the one SNS topic. It cannot touch other tables.
+        - DynamoDBReadPolicy:
+            TableName: !Ref WorkloadsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AlertsTable
+        - SNSPublishPolicy:
+            TopicName: !GetAtt BudgetAlertsTopic.TopicName
+      Events:
+        DeadlinesRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref CarbonShiftApi
+            Path: /deadlines
+            Method: POST
+
+  CarbonFetcherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/
+      Handler: carbon-fetcher.handler
+      Description: Fetches live UK grid carbon intensity; falls back to reference data.
+      # Needs no AWS permissions: outbound HTTPS only, no DynamoDB/SNS access.
+      Policies: []
+      Events:
+        CarbonRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref CarbonShiftApi
+            Path: /carbon
+            Method: GET
+
+  # ------------------------------------------------------------- API Gateway
+  CarbonShiftApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: Prod
+      Description: CarbonShift HTTP API — /score, /schedule, /deadlines, /carbon
+
+  # -------------------------------------------------------------- DynamoDB
+  # Key schemas and GSIs match dynamodb/tables.json exactly; keep in sync.
+  WorkloadsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: CarbonShift-Workloads
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: userId, AttributeType: S }
+        - { AttributeName: workloadId, AttributeType: S }
+        - { AttributeName: status, AttributeType: S }
+        - { AttributeName: deadlineISO, AttributeType: S }
+      KeySchema:
+        - { AttributeName: userId, KeyType: HASH }
+        - { AttributeName: workloadId, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: byStatus
+          KeySchema:
+            - { AttributeName: status, KeyType: HASH }
+            - { AttributeName: deadlineISO, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+        - IndexName: byDeadline
+          KeySchema:
+            - { AttributeName: userId, KeyType: HASH }
+            - { AttributeName: deadlineISO, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+
+  SchedulesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: CarbonShift-Schedules
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: workloadId, AttributeType: S }
+        - { AttributeName: windowStart, AttributeType: S }
+      KeySchema:
+        - { AttributeName: workloadId, KeyType: HASH }
+        - { AttributeName: windowStart, KeyType: RANGE }
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+
+  BudgetsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: CarbonShift-Budgets
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: userId, AttributeType: S }
+        - { AttributeName: budgetType, AttributeType: S }
+      KeySchema:
+        - { AttributeName: userId, KeyType: HASH }
+        - { AttributeName: budgetType, KeyType: RANGE }
+
+  AlertsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: CarbonShift-Alerts
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: userId, AttributeType: S }
+        - { AttributeName: createdAt, AttributeType: S }
+      KeySchema:
+        - { AttributeName: userId, KeyType: HASH }
+        - { AttributeName: createdAt, KeyType: RANGE }
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: CarbonShift-Users
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: userId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: userId, KeyType: HASH }
+
+  # ---------------------------------------------------------------- Cognito
+  CarbonShiftUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: CarbonShiftUsers
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      MfaConfiguration: 'OFF'
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          TemporaryPasswordValidityDays: 7
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: false
+          StringAttributeConstraints: { MinLength: 1, MaxLength: 2048 }
+        - Name: name
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+          StringAttributeConstraints: { MinLength: 1, MaxLength: 2048 }
+
+  CarbonShiftUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: CarbonShiftWebClient
+      UserPoolId: !Ref CarbonShiftUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 1
+      IdTokenValidity: 1
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: hours
+        IdToken: hours
+        RefreshToken: days
+
+  # --------------------------------------------------------------------- SNS
+  BudgetAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: BudgetAlerts
+      DisplayName: CarbonShift budget and deadline alerts
+
+  BudgetAlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref BudgetAlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # ------------------------------------------------------- Scheduled watchdog
+  DeadlineCheckSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Runs the deadline-checker every 15 minutes.
+      ScheduleExpression: rate(15 minutes)
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt DeadlineCheckerFunction.Arn
+          Id: DeadlineCheckerTarget
+          Input: '{"workloads": []}'
+          # NOTE: the scheduled invocation passes an empty list on purpose —
+          # it is a heartbeat proving the function runs. In production,
+          # point this at a small loader Lambda (or the API) that reads the
+          # Workloads table via the byStatus GSI and passes the items in.
+
+  DeadlineCheckSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref DeadlineCheckerFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DeadlineCheckSchedule.Arn
+
+Outputs:
+  ApiEndpoint:
+    Description: Base URL of the CarbonShift HTTP API (Prod stage).
+    Value: !Sub 'https://${CarbonShiftApi}.execute-api.${AWS::Region}.amazonaws.com/Prod'
+  UserPoolId:
+    Description: Cognito User Pool ID — put this in the frontend config.
+    Value: !Ref CarbonShiftUserPool
+  UserPoolClientId:
+    Description: Cognito User Pool Client ID — put this in the frontend config.
+    Value: !Ref CarbonShiftUserPoolClient
+  Tables:
+    Description: DynamoDB tables created by this stack.
+    Value: !Join
+      - ', '
+      - - !Ref WorkloadsTable
+        - !Ref SchedulesTable
+        - !Ref BudgetsTable
+        - !Ref AlertsTable
+        - !Ref UsersTable
+  TopicArn:
+    Description: SNS topic ARN for budget and deadline alerts.
+    Value: !Ref BudgetAlertsTopic
