@@ -112,7 +112,7 @@ function workloadCard(w, { showSchedule = true } = {}) {
   const win = w.scheduledWindow;
   const savings = (w.status === "scheduled" || w.status === "completed") && w.moneySaved !== null
     ? `<p><strong>Saved vs running now:</strong> $${Number(w.moneySaved).toFixed(2)} · ${Number(w.co2AvoidedG).toFixed(1)} g CO₂ avoided · <span class="score-pill">Green Score ${w.greenScore}</span></p>
-       <p class="muted small">Green Score ${w.greenScore} = cost ${w.costScore ?? "—"}/100 · carbon ${w.carbonScore ?? "—"}/100 (50% cost + 50% carbon). Before/after is compared with running now in your default region.</p>
+       <p class="muted small">Green Score ${w.greenScore} = cost ${w.costScore ?? "—"}/100 · carbon ${w.carbonScore ?? "—"}/100. The cost score is the % of the run-now cost saved, the carbon score the % of the run-now CO₂ avoided — their 50/50 average is the Green Score. 0 means scheduling gains nothing over running now. Before/after is compared with running now in your default region.</p>
        <p class="muted small">Before: $${Number(w.costNow).toFixed(2)} · ${Number(w.co2NowG).toFixed(1)} g CO₂ &nbsp;→&nbsp; After: $${Number(w.costScheduled).toFixed(2)} · ${Number(w.co2ScheduledG).toFixed(1)} g CO₂</p>`
     : "";
   return `<article class="workload-row">
@@ -198,7 +198,7 @@ async function initDashboard() {
     } else {
       box.innerHTML = `<div class="table-wrap"><table class="table"><thead><tr><th>Workload</th><th>Status</th><th class="num">Money saved</th><th class="num">CO₂ avoided</th><th class="num">Green Score</th><th class="num">Cost / Carbon</th></tr></thead><tbody>
       ${d.workloads.map((w) => `<tr><td><a href="/workloads/${w.id}">${esc(w.name)}</a>${w.example ? ' <span class="tag-sample">Example</span>' : ""}</td><td>${w.status}</td><td class="num">${w.moneySaved === null ? "—" : "$" + Number(w.moneySaved).toFixed(2)}</td><td class="num">${w.co2AvoidedG === null ? "—" : Number(w.co2AvoidedG).toFixed(0) + " g"}</td><td class="num">${w.greenScore === null ? "—" : w.greenScore}</td><td class="num">${w.costScore === null ? "—" : w.costScore + " / " + w.carbonScore}</td></tr>`).join("")}
-      </tbody></table></div><p class="muted small">Savings are compared with running now in your default region. Green Score = 50% cost score + 50% carbon score.</p>`;
+      </tbody></table></div><p class="muted small">Savings are compared with running now in your default region. Green Score = 50% cost score + 50% carbon score — the cost score is the % of the run-now cost saved, the carbon score the % of the run-now CO₂ avoided.</p>`;
     }
   } catch (e) { toast(e.message); }
 }
@@ -273,11 +273,11 @@ async function initWorkloadDetail() {
     winBox.innerHTML = `<div class="explain"><h3>The trade-off, side by side</h3>
       <p class="muted">The engine picks the best Green Score — but the cheapest window and the greenest window are not always the same. Here are all three, with their real cost and CO₂, so the choice is yours to check.</p>
       <div class="tradeoffs">${tradeoffCard("Cheapest window", cheapest)}${tradeoffCard("Greenest window", greenest)}${tradeoffCard("Chosen window · best Green Score", chosen, "chosen")}</div></div>
-      <p class="muted small">Showing the top ${windows.length} of ${totalWindows} candidate windows, best first. Each Green Score is shown with its two components — cost score and carbon score (50% each) — so you can see whether a window wins on price, on carbon, or on both. ${liveAvailable ? "Live grid data is in use where available." : "Live data unavailable — no windows can be shown until a live feed returns."}</p>` +
+      <p class="muted small">Showing the top ${windows.length} of ${totalWindows} candidate windows, best first. Each Green Score is shown with its two components — cost score (% of the run-now cost saved) and carbon score (% of the run-now CO₂ avoided), 50% each — so you can see whether a window wins on price, on carbon, or on both. ${liveAvailable ? "Live grid data is in use where available." : "Live data unavailable — no windows can be shown until a live feed returns."}</p>` +
       windows.map((w, i) => `<article class="workload-row ${i === 0 ? "window-best" : ""}">
         <h3>${i === 0 ? "Best window · " : ""}${regionLabel(w.region)} <span class="score-pill">Green Score ${w.greenScore}</span></h3>
         <p class="workload-meta">${fmtDate(w.startISO)} → ${fmtDate(w.endISO)} · cost $${w.cost.toFixed(2)} · ${w.co2G.toFixed(1)} g CO₂</p>
-        <p class="muted small">Cost score ${w.costScore}/100 · Carbon score ${w.carbonScore}/100 — the window's cost and carbon ranked against all ${totalWindows} candidate windows.</p>
+        <p class="muted small">Cost score ${w.costScore}/100 · Carbon score ${w.carbonScore}/100 — the % of the run-now cost saved and the % of the run-now CO₂ avoided, versus running now in your default region.</p>
       </article>`).join("");
   } catch (e) {
     box.innerHTML = `<p class="form-error">${esc(e.message)}</p>`;
@@ -306,7 +306,7 @@ async function initSchedule() {
       ${w.scheduledWindow ? `<p><strong>Currently scheduled:</strong> ${regionLabel(w.scheduledWindow.region)} · ${fmtDate(w.scheduledWindow.startISO)} · <span class="score-pill">Green Score ${w.greenScore}</span></p>` : ""}
       ${top.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Window</th><th>Region</th><th class="num">Cost</th><th class="num">CO₂</th><th class="num">Cost score</th><th class="num">Carbon score</th><th class="num">Green Score</th></tr></thead><tbody>
       ${top.map((c) => `<tr><td>${fmtDate(c.startISO)}</td><td>${regionLabel(c.region)}</td><td class="num">$${c.cost.toFixed(2)}</td><td class="num">${c.co2G.toFixed(0)} g</td><td class="num">${c.costScore}</td><td class="num">${c.carbonScore}</td><td class="num">${c.greenScore}</td></tr>`).join("")}</tbody></table></div>
-      <p class="muted small">Green Score = 50% cost score + 50% carbon score. Savings are compared with running now in your default region.</p>` : `<p class="form-error">No feasible window before the deadline — the allowed regions have no live carbon data right now, or the deadline leaves no room. CarbonShift never schedules on invented numbers.</p>`}
+      <p class="muted small">Cost score = % of the run-now cost saved · Carbon score = % of the run-now CO₂ avoided. Green Score is their 50/50 average — 0 means scheduling gains nothing over running now. Savings are compared with running now in your default region.</p>` : `<p class="form-error">No feasible window before the deadline — the allowed regions have no live carbon data right now, or the deadline leaves no room. CarbonShift never schedules on invented numbers.</p>`}
       <div class="row-actions"><a class="btn btn-outline btn-sm" href="/workloads/${w.id}">All windows</a>
       <button class="btn btn-gold btn-sm" data-schedule="${w.id}">${w.status === "scheduled" ? "Re-schedule" : "Schedule best window"}</button></div></article>`;
     }
@@ -489,6 +489,26 @@ async function initSettings() {
   });
 }
 
+function initForgotPassword() {
+  const form = document.getElementById("forgot-form");
+  if (!form) return;
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById("forgot-error");
+    const doneEl = document.getElementById("forgot-done");
+    errEl.hidden = true;
+    const fd = new FormData(form);
+    try {
+      await api("/api/auth/forgot-password", { method: "POST", body: { email: fd.get("email") } });
+      form.hidden = true;
+      doneEl.hidden = false;
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.hidden = false;
+    }
+  });
+}
+
 function initAuthForms() {
   const tzSel = document.getElementById("signup-timezone");
   if (tzSel) tzSel.value = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -573,6 +593,7 @@ function initInstall() {
 
 document.addEventListener("DOMContentLoaded", () => {
   initAuthForms();
+  initForgotPassword();
   initContact();
   initLogout();
   initInstall();

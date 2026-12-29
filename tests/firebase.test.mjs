@@ -7,8 +7,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   firebaseEnabled, encodeValue, decodeValue, encodeFields, decodeFields,
-  idTokenExpiry,
+  idTokenExpiry, fbSendPasswordReset,
 } from "../src/firebase.mjs";
+
+const realFetch = globalThis.fetch;
 
 test("firebase is disabled without env vars", () => {
   delete process.env.FIREBASE_API_KEY;
@@ -50,6 +52,69 @@ test("ID token expiry parses the exp claim; garbage returns 0", () => {
   assert.equal(idTokenExpiry(`header.${payload}.sig`), 1799000000);
   assert.equal(idTokenExpiry("not-a-token"), 0);
   assert.equal(idTokenExpiry(""), 0);
+});
+
+// Password reset: the request Firebase's sendPasswordResetEmail makes
+// (sendOobCode PASSWORD_RESET), with unknown emails swallowed so the
+// endpoint cannot enumerate accounts.
+test("fbSendPasswordReset sends PASSWORD_RESET for the email", async () => {
+  process.env.FIREBASE_API_KEY = "test-key";
+  process.env.FIREBASE_PROJECT_ID = "test-project";
+  let seenUrl = "";
+  let seenBody = null;
+  globalThis.fetch = async (url, opts) => {
+    seenUrl = String(url);
+    seenBody = JSON.parse(opts.body);
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  try {
+    const r = await fbSendPasswordReset("user@example.com");
+    assert.equal(r.ok, true);
+    assert.match(seenUrl, /identitytoolkit\.googleapis\.com\/v1\/accounts:sendOobCode\?key=test-key/);
+    assert.equal(seenBody.requestType, "PASSWORD_RESET");
+    assert.equal(seenBody.email, "user@example.com");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("fbSendPasswordReset treats an unknown email as success (no enumeration)", async () => {
+  process.env.FIREBASE_API_KEY = "test-key";
+  process.env.FIREBASE_PROJECT_ID = "test-project";
+  globalThis.fetch = async () => ({
+    ok: false, status: 400,
+    json: async () => ({ error: { message: "EMAIL_NOT_FOUND" } }),
+  });
+  try {
+    const r = await fbSendPasswordReset("nobody@example.com");
+    assert.equal(r.ok, true);
+    assert.equal(r.unknownEmail, true);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("fbSendPasswordReset throws 429 when Firebase rate-limits, and 400 otherwise", async () => {
+  process.env.FIREBASE_API_KEY = "test-key";
+  process.env.FIREBASE_PROJECT_ID = "test-project";
+  globalThis.fetch = async () => ({
+    ok: false, status: 400,
+    json: async () => ({ error: { message: "TOO_MANY_ATTEMPTS_TRY_LATER : Too many attempts." } }),
+  });
+  try {
+    await assert.rejects(() => fbSendPasswordReset("user@example.com"), (e) => e.status === 429 && /Too many reset requests/.test(e.message));
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  globalThis.fetch = async () => ({
+    ok: false, status: 400,
+    json: async () => ({ error: { message: "INVALID_EMAIL" } }),
+  });
+  try {
+    await assert.rejects(() => fbSendPasswordReset("user@example.com"), /valid email address/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 
 test("workload records survive a Firestore encode/decode round-trip", () => {

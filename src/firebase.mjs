@@ -96,6 +96,29 @@ export async function fbSendVerification(idToken) {
   return { ok: true };
 }
 
+// Send the password-reset email (Firebase's sendPasswordResetEmail, via
+// the Identity Toolkit REST API). The email links to Firebase's hosted
+// reset page, where the user chooses a new password — no new password is
+// ever sent through this server. An unknown email is NOT an error for the
+// caller: the reset request always gets the same generic answer, so the
+// endpoint cannot be used to enumerate accounts. Only genuine failures
+// (rate limiting, Firebase errors) throw.
+export async function fbSendPasswordReset(email) {
+  const { apiKey } = cfg();
+  const { ok, json } = await fbJson(`${ITK_BASE}/accounts:sendOobCode?key=${apiKey}`, {
+    requestType: "PASSWORD_RESET", email,
+  });
+  if (!ok) {
+    const code = String(json?.error?.message || "").split(" : ")[0];
+    if (code === "EMAIL_NOT_FOUND") return { ok: true, unknownEmail: true };
+    if (code === "TOO_MANY_ATTEMPTS_TRY_LATER") {
+      throw Object.assign(new Error("Too many reset requests. Try again later."), { status: 429 });
+    }
+    throw Object.assign(new Error(firebaseErrorMessage(json, "Could not send password-reset email")), { status: 400 });
+  }
+  return { ok: true };
+}
+
 export async function fbChangePassword(idToken, newPassword) {
   const { apiKey } = cfg();
   const { ok, json } = await fbJson(`${ITK_BASE}/accounts:update?key=${apiKey}`, {

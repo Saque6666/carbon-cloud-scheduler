@@ -57,13 +57,13 @@ export const HERO_ART = `<svg class="hero-art" viewBox="0 0 520 300" role="img" 
 <text x="130" y="152" text-anchor="middle" fill="#FAF9F6" font-size="12" letter-spacing="2">GREEN SCORE</text>
 <rect x="240" y="56" width="230" height="46" rx="8" fill="#0A0A0A" stroke="#C9A227"/>
 <text x="256" y="76" fill="#FAF9F6" font-size="13">Nightly backup · 3h</text>
-<text x="256" y="94" fill="#D4AF37" font-size="12">Moved to the greenest window before its deadline</text>
+<text x="256" y="94" fill="#D4AF37" font-size="12" textLength="200" lengthAdjust="spacingAndGlyphs">Moved to the greenest window</text>
 <rect x="240" y="118" width="230" height="46" rx="8" fill="#0A0A0A" stroke="#C9A227"/>
 <text x="256" y="138" fill="#FAF9F6" font-size="13">ML training run · 6h</text>
-<text x="256" y="156" fill="#D4AF37" font-size="12">Scheduled where the grid is cleanest at midday</text>
+<text x="256" y="156" fill="#D4AF37" font-size="12" textLength="200" lengthAdjust="spacingAndGlyphs">Scheduled at the cleanest hour</text>
 <rect x="240" y="180" width="230" height="46" rx="8" fill="#0A0A0A" stroke="#C9A227"/>
 <text x="256" y="200" fill="#FAF9F6" font-size="13">Weekly report · 2h</text>
-<text x="256" y="218" fill="#D4AF37" font-size="12">Scored on real cost and live carbon intensity</text>
+<text x="256" y="218" fill="#D4AF37" font-size="12" textLength="200" lengthAdjust="spacingAndGlyphs">Scored on real cost and carbon</text>
 <path d="M60 250h400" stroke="#C9A227" stroke-width="1.5"/>
 <path d="M60 250l40-18 40 8 40-26 40 10 40-22 40 6 40-16 40 4 40-10" fill="none" stroke="#D4AF37" stroke-width="2.5"/>
 <circle cx="420" cy="196" r="5" fill="#D4AF37"/>
@@ -131,8 +131,8 @@ ${priceTableSection()}
 <p class="muted small">Carbon intensity varies through the day — it dips around midday with solar generation and peaks in the evening — so the same job can cost very different amounts of CO₂ depending on when it runs. CarbonShift reads that live, every five minutes, from the UK Carbon Intensity API for London (and from Electricity Maps for other regions when a key is configured).</p></section>
 <section id="score" class="section"><h2>How the Green Score works</h2>
 <div class="explain"><h3>One score, fully explainable</h3>
-<p>Every candidate window gets a Green Score from 0 to 100 — <strong>50% cost score + 50% carbon score</strong>. Each component is min-max normalised across all candidate windows for that workload, so a score of 100 means that window is the cheapest <em>and</em> the cleanest of everything feasible before the deadline, and 0 means the worst on both. Ties break to the lower cost, then the earliest start. Every workload page shows the two components next to the score, so no number is a black box.</p>
-<p><strong>Cost</strong> = duration × compute units × the real AWS on-demand price for the instance type in that region (AWS Price List — fetch date shown in the table above). <strong>CO₂</strong> = duration × compute units × 0.4 kWh per compute-hour × the live grid carbon intensity at that hour (UK Carbon Intensity API 48-hour forecast for London; Electricity Maps elsewhere when a key is set). <strong>Before/after</strong> compares the chosen window with running the job now in your default region — or, when that region has no live data, in the scheduled region. The full formula and the trade-offs are in <a href="/schedule">Schedule</a> and in the repo's <code>docs/ALGORITHM.md</code>.</p></div></section>
+<p>Every candidate window gets a Green Score from 0 to 100 — <strong>50% cost score + 50% carbon score</strong>. The cost score is the percentage of the run-now cost that window saves; the carbon score is the percentage of the run-now CO₂ it avoids. So a score of 0 means scheduling gains nothing over running the job now, and a score of 100 would mean free and zero-carbon (the theoretical maximum — never reached in practice). The score and the savings shown next to it always agree, because they measure the same thing against the same baseline: running the job now in your default region (or, when that region has no live grid data, in the live region where running now is cheapest). Ties break to the lower cost, then the earliest start. Every workload page shows the two components next to the score, so no number is a black box.</p>
+<p><strong>Cost</strong> = duration × compute units × the real AWS on-demand price for the instance type in that region (AWS Price List — fetch date shown in the table above). <strong>CO₂</strong> = duration × compute units × 0.4 kWh per compute-hour × the live grid carbon intensity at that hour (UK Carbon Intensity API 48-hour forecast for London; Electricity Maps elsewhere when a key is set). <strong>Before/after</strong> compares the chosen window with running the job now in your default region — or, when that region has no live data, in the live region where running now is cheapest. The full formula and the trade-offs are in <a href="/schedule">Schedule</a> and in the repo's <code>docs/ALGORITHM.md</code>.</p></div></section>
 <section id="tour" class="section"><h2>Take the two-minute tour</h2>
 <div class="cards-3">
 <div class="card"><h3>1 · Create an account</h3><p>Sign up in seconds — no card required. Six realistic example workflows (nightly backup, ETL batch, ML training, weekly report, log processing, data sync) are already there, labelled “Example”, ready to schedule or delete.</p></div>
@@ -166,7 +166,20 @@ ${error ? `<p class="form-error">${error}</p>` : ""}
 <label>Email<input type="email" name="email" required autocomplete="email" placeholder="you@example.com"></label>
 <label>Password<input type="password" name="password" required autocomplete="current-password" placeholder="Your password"></label>
 <button class="btn btn-gold btn-block" type="submit">Log in</button></form>
+<p class="muted small"><a href="/forgot-password">Forgot your password?</a></p>
 <p class="muted small">No account yet? <a href="/signup">Create one</a></p>
+</div></section>`,
+
+  forgotPassword: () => `
+<section class="auth-page"><div class="auth-card">
+<div class="auth-logo">${logo3D("md")}<span>Carbon<strong>Shift</strong></span></div>
+<h1>Reset your password</h1><p class="muted">Enter the email address for your account and we'll send you a link to choose a new password.</p>
+<form id="forgot-form" method="post" action="/api/auth/forgot-password" novalidate>
+<label>Email<input type="email" name="email" required autocomplete="email" placeholder="you@example.com"></label>
+<button class="btn btn-gold btn-block" type="submit">Send reset link</button></form>
+<p class="form-error" id="forgot-error" hidden></p>
+<div id="forgot-done" hidden><p class="form-ok">Check your inbox — if an account exists for that email, we've sent a password-reset link. Open the link in the email to choose a new password, then log in with it.</p><p class="muted small">No email after a few minutes? Check your spam folder, or <a href="/forgot-password">try again</a>.</p></div>
+<p class="muted small">Remembered your password? <a href="/login">Log in</a></p>
 </div></section>`,
 
   dashboard: () => `

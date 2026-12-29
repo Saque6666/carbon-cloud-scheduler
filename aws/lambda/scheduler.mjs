@@ -8,13 +8,16 @@
 //    current carbon intensity. There is nothing to optimise.
 //  - Deferrable workloads are scored across every candidate window:
 //    every hour start from now until (deadline - duration), in every
-//    allowed region. Each window gets a Green Score:
+//    allowed region. Each window gets a Green Score — the improvement over
+//    running the job NOW in the baseline region (the cleanest allowed
+//    region right now, which is also what costNowUSD / co2NowGrams use):
 //        Green Score = round(100 x (0.5 x costScore + 0.5 x carbonScore))
-//    where costScore / carbonScore are min-max normalised across the whole
-//    candidate set (1 = cheapest / cleanest in the set, 0 = most expensive /
-//    dirtiest; both are 1 when every candidate is equal, so a single
-//    candidate scores 100). The highest Green Score wins; ties break to
-//    the lower cost, then the earlier start.
+//    where costScore is the fraction of the run-now cost saved and
+//    carbonScore is the fraction of the run-now CO2 avoided (both clamped
+//    at 0, so a window that is worse than running now scores 0 on that
+//    axis). A window that saves nothing over running now scores 0 —
+//    never 100. The highest Green Score wins; ties break to the lower
+//    cost, then the earlier start.
 //
 // Input event:
 //   {
@@ -216,21 +219,15 @@ export const handler = async (event = {}) => {
     return badInput('no candidate windows exist before the deadline.');
   }
 
-  // ---- min-max normalise cost and carbon across the candidate set --------
-  const costs = candidates.map((c) => c.costUSD);
-  const carbons = candidates.map((c) => c.co2Grams);
-  const minCost = Math.min(...costs);
-  const maxCost = Math.max(...costs);
-  const minCarbon = Math.min(...carbons);
-  const maxCarbon = Math.max(...carbons);
-
-  // 1 when every candidate is equal (no spread to normalise against).
-  const normalise = (value, min, max) =>
-    max === min ? 1 : (max - value) / (max - min);
-
+  // ---- score every window against running NOW (the baseline above) ------
+  // The score is the improvement over running now, not a ranking against
+  // the other candidates: a window that saves nothing scores 0, never 100.
+  const clamp01 = (x) => Math.min(1, Math.max(0, x));
   for (const c of candidates) {
-    const costScore = normalise(c.costUSD, minCost, maxCost);
-    const carbonScore = normalise(c.co2Grams, minCarbon, maxCarbon);
+    const costScore = costNowUSD > 0 ? clamp01((costNowUSD - c.costUSD) / costNowUSD) : 0;
+    const carbonScore = co2NowGrams > 0 ? clamp01((co2NowGrams - c.co2Grams) / co2NowGrams) : 0;
+    c.costScore = Math.round(costScore * 100);
+    c.carbonScore = Math.round(carbonScore * 100);
     c.greenScore = Math.round(100 * (0.5 * costScore + 0.5 * carbonScore));
   }
 

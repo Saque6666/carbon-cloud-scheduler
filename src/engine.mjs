@@ -137,31 +137,98 @@ export function round2(n) {
   return Math.round(n * 100) / 100;
 }
 
-// Green Score for a candidate set: costScore and carbonScore are each
-// 1 - (value - min) / (max - min), defined as 1 when all values are equal.
-// GreenScore = round(100 * (0.5 * costScore + 0.5 * carbonScore)).
-// Scores are returned as 0-100 integers so the trade-off between cost and
-// carbon is visible separately instead of hidden inside one number.
-export function scoreComponents(cost, co2, minCost, maxCost, minCo2, maxCo2) {
-  const costScore = maxCost === minCost ? 1 : 1 - (cost - minCost) / (maxCost - minCost);
-  const carbonScore = maxCo2 === minCo2 ? 1 : 1 - (co2 - minCo2) / (maxCo2 - minCo2);
+// Green Score — improvement over running the job NOW, not a ranking
+// against the other candidate windows.
+//
+//   costScore   = round(100 × max(0, costNow − cost) / costNow)
+//   carbonScore = round(100 × max(0, co2Now − co2) / co2Now)
+//   greenScore  = round(100 × (0.5 × costScore/100 + 0.5 × carbonScore/100))
+//
+// In plain words: the cost score is the percentage of the run-now cost
+// saved, the carbon score is the percentage of the run-now CO₂ avoided,
+// and the Green Score is their 50/50 average. 0 means scheduling gains
+// nothing over running now; 100 would mean free and zero-carbon (the
+// theoretical maximum, never reached in practice).
+//
+// This replaced a min-max normalisation across the candidate set, under
+// which the best of a bad set scored 100 while saving nothing — e.g. a
+// live schedule of $0.14 / 18 g versus running now at $0.14 / 18 g scored
+// 100 (cost 100, carbon 100) with $0.00 saved and 0 g avoided. Under this
+// formula that schedule scores 0, and the earlier real-savings case
+// ($0.36 / 516 g → $0.15 / 456 g) scores 35 (58% of the cost saved, 12%
+// of the CO₂ avoided). The score and the savings shown next to it can
+// never disagree again: they measure the same thing against the same
+// baseline.
+export function scoreVsBaseline(cost, co2, costNow, co2Now) {
+  const clamp01 = (x) => Math.min(1, Math.max(0, x));
+  const costImp = costNow > 0 ? clamp01((costNow - cost) / costNow) : 0;
+  const carbonImp = co2Now > 0 ? clamp01((co2Now - co2) / co2Now) : 0;
   return {
-    costScore: Math.round(costScore * 100),
-    carbonScore: Math.round(carbonScore * 100),
-    greenScore: Math.round(100 * (0.5 * costScore + 0.5 * carbonScore)),
+    costScore: Math.round(costImp * 100),
+    carbonScore: Math.round(carbonImp * 100),
+    greenScore: Math.round(100 * (0.5 * costImp + 0.5 * carbonImp)),
   };
 }
 
-export function greenScore(cost, co2, minCost, maxCost, minCo2, maxCo2) {
-  return scoreComponents(cost, co2, minCost, maxCost, minCo2, maxCo2).greenScore;
+// Baseline for the before/after comparison and for Green Score scoring:
+// running the job NOW. The region is the user's default region when it has
+// live carbon data and a real price for the instance type; otherwise the
+// live region where running now is cheapest (ties: lowest current carbon
+// intensity, then region id). `regions` limits the pool the fallback may
+// pick from (a pinned workload compares against a region it may run in).
+// The region is always named in the result, so "saved vs what?" has one
+// answer everywhere the score appears.
+export function baselineNow({ durationHours, computeUnits = 1, instanceType = "t3.medium", now = new Date(), overrides = {}, defaultRegion, priceTable, regions } = {}) {
+  const live = liveRegionIds(overrides);
+  const { priced: allPriced } = pricedRegions(live, instanceType, priceTable);
+  if (allPriced.length === 0) {
+    throw new Error(
+      `No real AWS price is available for ${instanceType} in any region with live carbon data right now — the price table is incomplete for this instance type. Scheduling is paused, never guessed.`
+    );
+  }
+  // The default region is the comparison point whenever it has live data
+  // and a real price — even for a region-pinned workload, because the
+  // question is "what would running now cost me?", not "where may this
+  // job run?". Only the fallback (default region unusable) is restricted
+  // to the regions the job may run in.
+  let region = null;
+  if (defaultRegion && allPriced.includes(defaultRegion)) {
+    region = defaultRegion;
+  } else {
+    const pool = regions ? live.filter((r) => regions.includes(r)) : live;
+    const { priced } = pricedRegions(pool, instanceType, priceTable);
+    if (priced.length === 0) {
+      throw new Error(
+        `No real AWS price is available for ${instanceType} in any region with live carbon data right now — the price table is incomplete for this instance type. Scheduling is paused, never guessed.`
+      );
+    }
+    region = [...priced].sort(
+      (a, b) =>
+        costOfRun(a, durationHours, computeUnits, instanceType, priceTable) -
+          costOfRun(b, durationHours, computeUnits, instanceType, priceTable) ||
+        intensityAt(a, now, overrides) - intensityAt(b, now, overrides) ||
+        (a < b ? -1 : a > b ? 1 : 0)
+    )[0];
+  }
+  return {
+    region,
+    cost: costOfRun(region, durationHours, computeUnits, instanceType, priceTable),
+    co2: co2OfRun(region, durationHours, now, computeUnits, overrides),
+  };
 }
 
 // Candidate windows for a deferrable workload: every hour start from `now`
 // (rounded up to the next hour) until deadline - duration, across allowed
 // regions THAT HAVE LIVE CARBON DATA. Regions without live data are excluded
 // entirely — they are never scored on invented numbers.
-// Each candidate carries cost, CO2 and its Green Score.
-export function candidateWindows(workload, { now = new Date(), overrides = {}, priceTable } = {}) {
+// Each candidate carries cost, CO2 and its Green Score, scored against the
+// run-now baseline (see scoreVsBaseline): the score is the improvement over
+// running the job now, so a window that saves nothing never scores well.
+// The baseline is attached to the returned array (candidates.baseline) so
+// callers report the same before/after numbers the scores were computed
+// against. `defaultRegion` selects the baseline region when it has live
+// data and a real price; otherwise the cheapest live region is used.
+export function candidateWindows(workload, { now = new Date(), overrides = {}, priceTable, defaultRegion } = {}) {
   const duration = workload.durationHours;
   const deadline = new Date(workload.deadline);
   if (Number.isNaN(deadline.getTime())) throw new Error("Invalid deadline");
@@ -214,18 +281,17 @@ export function candidateWindows(workload, { now = new Date(), overrides = {}, p
   if (unpriced.length > 0) {
     candidates.unavailableRegions = unpriced.map((r) => ({ region: r, reason: "no-real-price" }));
   }
-  const costs = candidates.map((c) => c.cost);
-  const co2s = candidates.map((c) => c.co2G);
-  const minCost = Math.min(...costs);
-  const maxCost = Math.max(...costs);
-  const minCo2 = Math.min(...co2s);
-  const maxCo2 = Math.max(...co2s);
+  const baseline = baselineNow({
+    durationHours: duration, computeUnits: workload.computeUnits || 1,
+    instanceType, now, overrides, defaultRegion, priceTable, regions: live,
+  });
   for (const c of candidates) {
-    const s = scoreComponents(c.cost, c.co2G, minCost, maxCost, minCo2, maxCo2);
+    const s = scoreVsBaseline(c.cost, c.co2G, baseline.cost, baseline.co2);
     c.greenScore = s.greenScore;
     c.costScore = s.costScore;
     c.carbonScore = s.carbonScore;
   }
+  candidates.baseline = baseline;
   // Best first: highest Green Score, then lowest cost, then earliest start.
   candidates.sort(
     (a, b) =>
@@ -244,6 +310,7 @@ export function pickBestWindow(workload, opts) {
   if (!cands.length) return null;
   const best = cands[0];
   best.unavailableRegions = cands.unavailableRegions || [];
+  best.baseline = cands.baseline;
   return best;
 }
 
@@ -273,8 +340,9 @@ export function validateWorkload(w) {
 // `now` is injectable for tests. `defaultRegion` is the user's default
 // region used for the "run now" baseline — the before/after numbers are
 // always compared with running now in your default region (when it has live
-// carbon data; otherwise the scheduled region itself is the baseline, and
-// `baselineRegion` says so).
+// carbon data and a real price; otherwise the cheapest live region, and
+// `baselineRegion` says which). The Green Score is the improvement over
+// that same baseline, so the score and the savings can never disagree.
 export function scheduleWorkload(workload, { now = new Date(), overrides = {}, defaultRegion = "eu-west-2", priceTable } = {}) {
   validateWorkload(workload);
   const units = workload.computeUnits || 1;
@@ -286,13 +354,6 @@ export function scheduleWorkload(workload, { now = new Date(), overrides = {}, d
       "Live carbon data is unavailable right now — scheduling needs live grid data, and CarbonShift never schedules on invented numbers. Try again in a few minutes."
     );
   }
-  // Baseline region for the before/after comparison: the default region when
-  // it has live data AND a real price for this instance type, otherwise the
-  // region the job is scheduled in (which always has a real price).
-  const baselineRegion =
-    live.includes(defaultRegion) && hasRealPrice(instanceType, defaultRegion, priceTable)
-      ? defaultRegion
-      : null;
   // Regions with live data but no real price for this instance type are
   // skipped everywhere below and reported, never fatal.
   const { priced: livePriced, unpriced: unpricedRegions } = pricedRegions(live, instanceType, priceTable);
@@ -306,46 +367,38 @@ export function scheduleWorkload(workload, { now = new Date(), overrides = {}, d
   if (workload.class === "urgent") {
     // Run immediately in the priced live region with the lowest current
     // carbon intensity. Unpriced live regions are skipped, not fatal.
+    // The score is the improvement over running now in the baseline region
+    // (see scoreVsBaseline) — not a ranking against the other regions.
     let bestRegion = livePriced[0];
     let bestIntensity = Infinity;
-    const costsNow = {};
-    const co2NowByRegion = {};
     for (const r of livePriced) {
       const i = intensityAt(r, now, overrides);
       if (i < bestIntensity) {
         bestIntensity = i;
         bestRegion = r;
       }
-      costsNow[r] = costOfRun(r, duration, units, instanceType, priceTable);
-      co2NowByRegion[r] = co2OfRun(r, duration, now, units, overrides);
     }
     const start = new Date(now);
     const end = new Date(now.getTime() + duration * 3600_000);
     const cost = costOfRun(bestRegion, duration, units, instanceType, priceTable);
     const co2 = co2OfRun(bestRegion, duration, start, units, overrides);
-    const base = baselineRegion || bestRegion;
-    const costNow = costOfRun(base, duration, units, instanceType, priceTable);
-    const co2Now = co2OfRun(base, duration, start, units, overrides);
-    const scores = scoreComponents(
-      cost, co2,
-      Math.min(...Object.values(costsNow)), Math.max(...Object.values(costsNow)),
-      Math.min(...Object.values(co2NowByRegion)), Math.max(...Object.values(co2NowByRegion))
-    );
+    const baseline = baselineNow({ durationHours: duration, computeUnits: units, instanceType, now, overrides, defaultRegion, priceTable });
+    const scores = scoreVsBaseline(cost, co2, baseline.cost, baseline.co2);
     return {
       mode: "urgent",
       region: bestRegion,
-      baselineRegion: base,
+      baselineRegion: baseline.region,
       startISO: start.toISOString(),
       endISO: end.toISOString(),
       greenScore: scores.greenScore,
       costScore: scores.costScore,
       carbonScore: scores.carbonScore,
-      costNow,
-      co2NowG: co2Now,
+      costNow: baseline.cost,
+      co2NowG: baseline.co2,
       costScheduled: cost,
       co2ScheduledG: co2,
-      moneySaved: round2(Math.max(0, costNow - cost)),
-      co2AvoidedG: round2(Math.max(0, co2Now - co2)),
+      moneySaved: round2(Math.max(0, baseline.cost - cost)),
+      co2AvoidedG: round2(Math.max(0, baseline.co2 - co2)),
       unavailableRegions,
     };
   }
@@ -357,19 +410,21 @@ export function scheduleWorkload(workload, { now = new Date(), overrides = {}, d
       `Deadline is too soon: the workload needs ${duration} hour(s) but the deadline is before now + ${duration} hour(s). Pick a later deadline or shorten the duration.`
     );
   }
-  const best = pickBestWindow(workload, { now, overrides, priceTable });
+  const best = pickBestWindow(workload, { now, overrides, priceTable, defaultRegion });
   if (!best) {
     throw new Error(
       "No feasible scheduling window before the deadline: the regions you allow have no live carbon data right now, or no real AWS price for this instance type. Widen the region preference or try again when live grid data is back."
     );
   }
-  const base = baselineRegion || best.region;
-  const costNow = costOfRun(base, duration, units, instanceType, priceTable);
-  const co2Now = co2OfRun(base, duration, now, units, overrides);
+  // The baseline is the one the candidate scores were computed against, so
+  // the before/after numbers and the Green Score always agree.
+  const base = best.baseline;
+  const costNow = base.cost;
+  const co2Now = base.co2;
   return {
     mode: "deferrable",
     region: best.region,
-    baselineRegion: base,
+    baselineRegion: base.region,
     startISO: best.startISO,
     endISO: best.endISO,
     greenScore: best.greenScore,

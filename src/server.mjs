@@ -11,6 +11,7 @@ import { getIntensities, overridesFromIntensities } from "./carbon.mjs";
 import { readCollection, writeCollection, storageKind, enterFirebaseContext, runWithFirebase, firebaseDeleteUserData } from "./store.mjs";
 import {
   firebaseEnabled, fbSignUp, fbSignIn, fbLookup, fbSendVerification,
+  fbSendPasswordReset,
   fbChangePassword, fbDeleteAccount, fbRefreshToken, fsCreatePublicDoc,
 } from "./firebase.mjs";
 import {
@@ -173,6 +174,22 @@ async function loadSessionUser(req) {
   const users = await readCollection("users");
   const user = users[session.userId];
   if (!user) return null;
+  // The profile's emailVerified flag is written at signup (false) and at
+  // login — but a user who verifies while already signed in (session from
+  // signup) would keep a stale false flag and stay blocked by the
+  // scheduling gate until they logged out and back in. Refresh it from
+  // Firebase Auth whenever the stored flag is false, so verification takes
+  // effect on the very next request. A failed lookup keeps the stored flag
+  // — it never breaks the request — and once verified no lookup is needed.
+  if (firebaseEnabled() && fb && user.emailVerified === false) {
+    try {
+      const info = await fbLookup(fb.idToken);
+      if (info?.emailVerified) {
+        user.emailVerified = true;
+        await runWithFirebase(fb, () => writeCollection("users", { [user.id]: user }));
+      }
+    } catch { /* stored flag stands */ }
+  }
   return { user, fb, sessionToken: token };
 }
 
@@ -454,6 +471,32 @@ async function apiAuthLogin(req, res) {
   } catch {
     return err(res, 500, "Login succeeded, but we couldn't save your session. Please try again.");
   }
+}
+
+// Request a password-reset email. Public, Firebase mode only: Firebase
+// sends the reset link (its hosted reset page) via sendOobCode
+// PASSWORD_RESET. The response is always the same generic success whether
+// or not the email has an account, so the endpoint cannot be used to
+// enumerate accounts. In fallback mode there is no email sender, so the
+// API says so plainly instead of pretending an email was sent.
+async function apiAuthForgotPassword(req, res) {
+  if (rateLimitExceeded(`forgot:${clientIp(req)}`, 5, 60 * 60_000)) {
+    res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "3600" });
+    res.end(JSON.stringify({ error: "Too many reset requests from this address. Try again later." }));
+    return;
+  }
+  const body = await readBody(req);
+  const email = (body.email || "").trim().toLowerCase();
+  if (!isValidEmail(email)) return err(res, 400, "Enter a valid email address");
+  if (!firebaseEnabled()) {
+    return err(res, 400, "Password reset by email is not available in this deployment. Contact support to regain access to your account.");
+  }
+  try {
+    await fbSendPasswordReset(email);
+  } catch (e) {
+    return err(res, e.status || 400, e.message);
+  }
+  sendJson(res, 200, { ok: true });
 }
 
 async function apiAuthLogout(req, res) {
@@ -744,7 +787,7 @@ async function apiWindows(req, res, auth, url) {
   try {
     const intensities = await currentIntensities();
     const overrides = overridesFromIntensities(intensities);
-    const windows = candidateWindows(workload, { now: new Date(), overrides });
+    const windows = candidateWindows(workload, { now: new Date(), overrides, defaultRegion: auth.user.defaultRegion || "ap-southeast-1" });
     sendJson(res, 200, {
       workloadId,
       windows: windows.slice(0, 60),
@@ -971,7 +1014,7 @@ function redirect(res, location) {
 async function renderPage(req, res, pageKey, title, bodyFn, { authRequired = false } = {}) {
   const { user, unreadCount } = await pageUser(req);
   if (authRequired && !user) return redirect(res, "/login");
-  if ((pageKey === "login" || pageKey === "signup") && user) return redirect(res, "/dashboard");
+  if ((pageKey === "login" || pageKey === "signup" || pageKey === "forgot-password") && user) return redirect(res, "/dashboard");
   const body = typeof bodyFn === "function" ? bodyFn() : bodyFn;
   sendHtml(res, 200, layout({ title, body, user, unreadCount, page: pageKey }));
 }
@@ -1087,6 +1130,7 @@ async function handleRequest(req, res) {
       if (pathname === "/api/auth/signup" && method === "POST") return await apiAuthSignup(req, res);
       if (pathname === "/api/auth/login" && method === "POST") return await apiAuthLogin(req, res);
       if (pathname === "/api/auth/logout" && method === "POST") return await apiAuthLogout(req, res);
+      if (pathname === "/api/auth/forgot-password" && method === "POST") return await apiAuthForgotPassword(req, res);
       // Contact form is public: visitors are not signed in. (It was inside
       // the authenticated block before; logged-out submissions failed 401.)
       if (pathname === "/api/contact" && method === "POST") {
@@ -1135,6 +1179,7 @@ async function handleRequest(req, res) {
             pages.home(await homeSnapshot()));
         case "/signup": return await renderPage(req, res, "signup", "Create account", pages.signup());
         case "/login": return await renderPage(req, res, "login", "Log in", pages.login());
+        case "/forgot-password": return await renderPage(req, res, "forgot-password", "Reset your password", pages.forgotPassword());
         case "/dashboard": return await renderPage(req, res, "dashboard", "Dashboard", pages.dashboard(), { authRequired: true });
         case "/workloads": return await renderPage(req, res, "workloads", "Workloads", pages.workloads(), { authRequired: true });
         case "/schedule": return await renderPage(req, res, "schedule", "Schedule / Queue", pages.schedule(), { authRequired: true });

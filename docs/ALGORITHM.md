@@ -52,26 +52,36 @@ the region is excluded from scheduling entirely.
 
 ## Green Score
 
-For one workload, the engine first builds the full candidate set (below) and
-finds the minimum and maximum cost and CO₂ across it. Each candidate is then
-scored on both axes, min-max normalised across that set:
+The Green Score measures **improvement over running the job now** — the
+same baseline the before/after savings use. For a candidate window:
 
 ```
-costScore   = 1 − (cost − minCost) / (maxCost − minCost)      [1 if all equal]
-carbonScore = 1 − (co2  − minCo2)  / (maxCo2  − minCo2)       [1 if all equal]
-greenScore  = round(100 × (0.5 × costScore + 0.5 × carbonScore))
+costScore   = round(100 × max(0, costNow − cost) / costNow)
+carbonScore = round(100 × max(0, co2Now − co2) / co2Now)
+greenScore  = round(100 × (0.5 × costScore/100 + 0.5 × carbonScore/100))
 ```
 
-- `costScore` and `carbonScore` are shown as integers 0–100 next to every
-  Green Score, so a user can see whether a window wins on price, on carbon,
-  or on both.
+- `costScore` is the percentage of the run-now cost the window saves;
+  `carbonScore` is the percentage of the run-now CO₂ it avoids. Both are
+  shown as integers 0–100 next to every Green Score, so a user can see
+  whether a window wins on price, on carbon, or on both.
 - The 50/50 weighting is deliberate and visible: a window that is cheapest
   but dirtiest and a window that is cleanest but priciest can tie — the tie
   is broken by lower cost, then earliest start. The trade-off is shown on the
   workload page (cheapest window vs greenest window vs chosen window).
-- Scores are **relative to the candidate set**, not absolute: a Green Score
-  of 100 means "the best of everything feasible for this workload before its
-  deadline", not "zero carbon". The UI states this.
+- Scores are **absolute improvement over running now, not a ranking
+  against the other candidates**: a Green Score of 0 means scheduling gains
+  nothing over running now, and 100 would mean free and zero-carbon (the
+  theoretical maximum). A schedule that saves $0.00 and 0 g therefore
+  scores 0 — it can never display a perfect score. The score and the
+  savings shown next to it can never disagree, because they measure the
+  same thing against the same baseline.
+
+(An earlier version normalised each component min-max across the
+candidate set, so the best of a bad set scored 100 while saving nothing —
+e.g. a live schedule of $0.14 / 18 g versus running now at $0.14 / 18 g
+scored 100 with $0.00 saved. That formula was replaced in December 2026
+and is pinned by regression tests in `tests/engine.test.mjs`.)
 
 ## Candidate windows (deferrable workloads)
 
@@ -97,10 +107,11 @@ arithmetic operations. No search heuristics are needed at this scale.
 ## Urgent workloads
 
 Urgent jobs skip the window search and run immediately, in the live region
-with the lowest **current** carbon intensity. Their Green Score is computed
-against the same normalisation, but across the live regions *right now*
-(min/max cost and CO₂ of running immediately in each live region), so the
-score still means "how good is this choice versus the alternatives now".
+with the lowest **current** carbon intensity. Their Green Score is the same
+improvement-over-running-now formula, scored against the baseline region
+(default region when it has live data, otherwise the live region where
+running now is cheapest), so the score still means "how much better than
+running now in your default region".
 
 ## Before / after and savings
 
@@ -113,10 +124,12 @@ Every scheduling result reports:
 | `moneySaved`, `co2AvoidedG` | `max(0, now − scheduled)` — floored at zero |
 | `baselineRegion` | The region the "now" figures use, named in the result |
 
-**Baseline region:** the user's default region when it has live data;
-otherwise the region the job was scheduled in. It is always named
-(`baselineRegion`) and shown in the UI, because "saved vs what?" is the
-question that decides whether a saving is real.
+**Baseline region:** the user's default region when it has live data and a
+real price; otherwise the live region where running now is cheapest (ties:
+lowest current carbon intensity). It is always named (`baselineRegion`) and
+shown in the UI, because "saved vs what?" is the question that decides
+whether a saving is real. The Green Score is scored against this same
+baseline, so the score and the savings always agree.
 
 **Why savings are floored at zero:** a chosen window can cost *more* than
 running now (if it is much cleaner — the 50/50 weighting allows that). The
@@ -155,8 +168,10 @@ unlocks cross-region money savings.
 
 ## Tests
 
-`tests/engine.test.mjs` pins the maths with explicit fixtures: score
-normalisation (including the all-equal edge case), window selection and
-tie-breaking, deadline rejection, refusal when no live data exists, urgent
-routing, and the property that every example workflow saves both money and
-CO₂ at every hour of the day under a full live fixture.
+`tests/engine.test.mjs` pins the maths with explicit fixtures: the
+baseline-anchored Green Score formula (including the two live data points
+— zero improvement scores 0, never 100; $0.36 / 516 g → $0.15 / 456 g
+scores 35), window selection and tie-breaking, deadline rejection,
+refusal when no live data exists, urgent routing, and the property that
+every example workflow saves both money and CO₂ at every hour of the day
+under a full live fixture.

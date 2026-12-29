@@ -8,7 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   REGIONS, intensityAt, liveRegionIds, costOfRun, co2OfRun,
-  greenScore, scoreComponents, candidateWindows, pickBestWindow,
+  scoreVsBaseline, baselineNow, candidateWindows, pickBestWindow,
   validateWorkload, scheduleWorkload, setPriceTable, pricePerHour,
 } from "../src/engine.mjs";
 import { exampleWorkflows } from "../src/seed.mjs";
@@ -100,22 +100,45 @@ test("CO2 formula uses the live intensity at the window start hour", () => {
   assert.equal(co2OfRun("eu-west-2", 2, new Date("2027-01-05T20:00:00Z"), 1, FULL_OVERRIDES), 320);
 });
 
-test("Green Score math: best on both axes scores 100, worst scores 0", () => {
-  assert.equal(greenScore(0.1, 100, 0.1, 0.5, 100, 500), 100);
-  assert.equal(greenScore(0.5, 500, 0.1, 0.5, 100, 500), 0);
-  assert.equal(greenScore(0.3, 300, 0.1, 0.5, 100, 500), 50);
+// Green Score measures improvement over running NOW — not a ranking
+// against the other candidates. The two data points below are real:
+// the live production case (Paris, 29 Dec 2026) and the earlier engine
+// test case. A schedule that saves nothing must never display a perfect
+// score.
+test("Green Score: zero improvement over running now scores 0, never 100 (live production case)", () => {
+  // Live, 29 Dec 2026: best window $0.14 / 18 g vs running now $0.14 /
+  // 18 g — the old min-max formula scored this 100 (cost 100, carbon
+  // 100) with $0.00 saved and 0 g avoided. It must score 0.
+  assert.deepEqual(scoreVsBaseline(0.14, 18, 0.14, 18), { costScore: 0, carbonScore: 0, greenScore: 0 });
 });
 
-test("Green Score edge case: all costs equal still scores the carbon axis (costScore = 1)", () => {
-  const s = scoreComponents(0.2, 200, 0.2, 0.2, 100, 500);
-  assert.equal(s.costScore, 100);
-  assert.equal(s.carbonScore, 75); // 1 - (200-100)/(500-100) = 0.75
-  assert.equal(s.greenScore, 88); // round(100 * (0.5*1 + 0.5*0.75)) = 88
-  assert.equal(greenScore(0.2, 200, 0.2, 0.2, 100, 500), 88);
-  const s2 = scoreComponents(0.2, 100, 0.2, 0.2, 100, 100);
-  assert.equal(s2.costScore, 100);
-  assert.equal(s2.carbonScore, 100);
-  assert.equal(s2.greenScore, 100);
+test("Green Score: real savings score as the % saved on each axis (earlier engine case)", () => {
+  // $0.36 / 516 g → $0.15 / 456 g: 58% of the cost saved, 12% of the CO₂
+  // avoided, Green Score 35 (their 50/50 average). The old formula
+  // scored this 73 — a ranking against the other windows, not the saving.
+  assert.deepEqual(scoreVsBaseline(0.15, 456, 0.36, 516), { costScore: 58, carbonScore: 12, greenScore: 35 });
+});
+
+test("Green Score: components are the % saved vs running now, clamped at 0", () => {
+  assert.deepEqual(scoreVsBaseline(0.1, 100, 0.5, 500), { costScore: 80, carbonScore: 80, greenScore: 80 });
+  assert.deepEqual(scoreVsBaseline(0.5, 500, 0.5, 500), { costScore: 0, carbonScore: 0, greenScore: 0 });
+  // Worse than running now on an axis scores 0 on that axis, never negative.
+  assert.deepEqual(scoreVsBaseline(0.6, 600, 0.5, 500), { costScore: 0, carbonScore: 0, greenScore: 0 });
+  assert.deepEqual(scoreVsBaseline(0.1, 600, 0.5, 500), { costScore: 80, carbonScore: 0, greenScore: 40 });
+  // A zero run-now baseline cannot divide: that axis scores 0.
+  assert.deepEqual(scoreVsBaseline(0, 0, 0, 0), { costScore: 0, carbonScore: 0, greenScore: 0 });
+});
+
+test("baseline: default region when live and priced, else cheapest live region", () => {
+  const b = baselineNow({ durationHours: 3, computeUnits: 1, instanceType: "t3.medium", now: NOW, overrides: FULL_OVERRIDES, defaultRegion: "ap-southeast-1" });
+  assert.equal(b.region, "ap-southeast-1");
+  assert.equal(b.cost, 0.36);
+  assert.equal(b.co2, 516);
+  // Default region with no live data: cheapest live region wins the fallback.
+  const b2 = baselineNow({ durationHours: 3, computeUnits: 1, instanceType: "t3.medium", now: NOW, overrides: FULL_OVERRIDES, defaultRegion: "xx-nowhere-1" });
+  assert.equal(b2.region, "us-east-1"); // $0.05/h is the cheapest live price
+  assert.equal(b2.cost, 0.15);
+  assert.equal(b2.co2, 456);
 });
 
 test("candidate windows exclude regions with no live data", () => {
@@ -173,31 +196,58 @@ test("urgent workloads run immediately in the lowest-carbon LIVE region", () => 
   assert.equal(result.mode, "urgent");
   assert.equal(result.region, "eu-west-1"); // Ireland 210 is the lowest live reading
   assert.equal(result.startISO, NOW.toISOString());
-  assert.equal(result.carbonScore, 100); // lowest carbon of all live regions right now
   assert.equal(result.costNow, 0.12); // 1h x $0.12 (Singapore default)
   assert.equal(result.co2NowG, 172); // 1 x 0.4 x 430
   assert.equal(result.costScheduled, 0.1);
   assert.equal(result.co2ScheduledG, 84); // 1 x 0.4 x 210
   assert.equal(result.moneySaved, 0.02);
   assert.equal(result.co2AvoidedG, 88);
+  // Scores are the improvement over running now in Singapore: 17% of the
+  // cost saved, 51% of the CO₂ avoided, Green Score 34.
+  assert.equal(result.costScore, 17);
+  assert.equal(result.carbonScore, 51);
+  assert.equal(result.greenScore, 34);
 });
 
 test("before/after: a deferrable job moved to the best live window saves BOTH money and CO2 (Singapore default)", () => {
   const result = scheduleWorkload(deferrable(), { now: NOW, overrides: FULL_OVERRIDES, defaultRegion: "ap-southeast-1" });
-  // Cheapest live region (us-east-1, $0.05) wins the 50/50 blend at the earliest hour.
-  assert.equal(result.region, "us-east-1");
-  assert.equal(result.startISO, "2027-01-05T19:00:00.000Z");
-  assert.equal(result.endISO, "2027-01-05T22:00:00.000Z");
+  // Best improvement over running now in Singapore is London's midday dip
+  // (12:00–15:00, 100 gCO₂/kWh): 17% of the cost saved, 77% of the CO₂
+  // avoided, Green Score 47. The cheapest window (us-east-1 now, $0.15 /
+  // 456 g, score 35) saves more money but far less CO₂.
+  assert.equal(result.region, "eu-west-2");
+  assert.equal(result.startISO, "2027-01-06T12:00:00.000Z");
+  assert.equal(result.endISO, "2027-01-06T15:00:00.000Z");
   assert.equal(result.costNow, 0.36); // 3h x $0.12
   assert.equal(result.co2NowG, 516); // 3 x 0.4 x 430
-  assert.equal(result.costScheduled, 0.15); // 3h x $0.05
-  assert.equal(result.co2ScheduledG, 456); // 3 x 0.4 x 380
-  assert.equal(result.moneySaved, 0.21);
-  assert.equal(result.co2AvoidedG, 60);
-  assert.equal(result.greenScore, 73);
-  assert.equal(result.costScore, 100);
-  assert.equal(result.carbonScore, 46);
+  assert.equal(result.costScheduled, 0.3); // 3h x $0.10
+  assert.equal(result.co2ScheduledG, 120); // 3 x 0.4 x 100
+  assert.equal(result.moneySaved, 0.06);
+  assert.equal(result.co2AvoidedG, 396);
+  assert.equal(result.greenScore, 47);
+  assert.equal(result.costScore, 17);
+  assert.equal(result.carbonScore, 77);
   assert.ok(result.moneySaved > 0 && result.co2AvoidedG > 0);
+});
+
+// Zero improvement over running now scores 0 — the live production case
+// (Paris, 29 Dec 2026: best window $0.14 / 18 g vs running now $0.14 /
+// 18 g, which the old formula scored 100). Here a single live region with
+// flat intensity: every window equals running now.
+test("zero improvement: when the best window equals running now the Green Score is 0", () => {
+  const flatLondon = { "eu-west-2": { source: "live-uk", fetchedAt: "2027-01-05T00:00:00Z", current: 100 } };
+  const result = scheduleWorkload(deferrable(), { now: NOW, overrides: flatLondon, defaultRegion: "eu-west-2" });
+  assert.equal(result.region, "eu-west-2");
+  assert.equal(result.startISO, "2027-01-05T19:00:00.000Z"); // best window is right now
+  assert.equal(result.costNow, 0.3);
+  assert.equal(result.co2NowG, 120);
+  assert.equal(result.costScheduled, 0.3);
+  assert.equal(result.co2ScheduledG, 120);
+  assert.equal(result.moneySaved, 0);
+  assert.equal(result.co2AvoidedG, 0);
+  assert.equal(result.greenScore, 0);
+  assert.equal(result.costScore, 0);
+  assert.equal(result.carbonScore, 0);
 });
 
 test("region preference pinned to London rides the midday dip", () => {
@@ -205,7 +255,11 @@ test("region preference pinned to London rides the midday dip", () => {
   assert.equal(result.region, "eu-west-2");
   assert.equal(result.startISO, "2027-01-06T12:00:00.000Z");
   assert.equal(result.endISO, "2027-01-06T15:00:00.000Z");
-  assert.equal(result.greenScore, 100); // cheapest+cleanest hour in the only allowed region
+  // 17% of the cost saved, 77% of the CO₂ avoided vs running now in
+  // Singapore — Green Score 47, not 100: 100 would mean free and zero-carbon.
+  assert.equal(result.greenScore, 47);
+  assert.equal(result.costScore, 17);
+  assert.equal(result.carbonScore, 77);
   assert.equal(result.costNow, 0.36);
   assert.equal(result.co2NowG, 516);
   assert.equal(result.costScheduled, 0.3);
@@ -250,10 +304,10 @@ test("missing price: a live region without a real price is skipped and reported,
   setPriceTable(partial);
   try {
     const result = scheduleWorkload(deferrable(), { now: NOW, overrides: FULL_OVERRIDES, defaultRegion: "ap-southeast-1" });
-    // Same best window as with the full table (us-east-1) — Ireland was
-    // never the winner — but it is now reported as unavailable.
-    assert.equal(result.region, "us-east-1");
-    assert.equal(result.startISO, "2027-01-05T19:00:00.000Z");
+    // Same best window as with the full table (London midday dip) — Ireland
+    // was never the winner — but it is now reported as unavailable.
+    assert.equal(result.region, "eu-west-2");
+    assert.equal(result.startISO, "2027-01-06T12:00:00.000Z");
     assert.deepEqual(result.unavailableRegions, [{ region: "eu-west-1", reason: "no-real-price" }]);
     const wins = candidateWindows(deferrable(), { now: NOW, overrides: FULL_OVERRIDES });
     assert.ok(wins.length > 0);

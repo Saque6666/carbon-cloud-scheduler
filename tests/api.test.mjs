@@ -329,6 +329,29 @@ test("contact form works without signing in and stores the message", async () =>
   assert.equal(bad.status, 400);
 });
 
+test("forgot-password page renders and the login page links to it", async () => {
+  const page = await req("/forgot-password");
+  assert.equal(page.status, 200);
+  assert.match(page.text, /Reset your password/);
+  assert.match(page.text, /forgot-form/);
+  assert.match(page.text, /Send reset link/);
+  const login = await req("/login");
+  assert.equal(login.status, 200);
+  assert.match(login.text, /href="\/forgot-password"/);
+  assert.match(login.text, /Forgot your password/);
+});
+
+test("forgot-password API validates the email and is truthful without Firebase", async () => {
+  const bad = await req("/api/auth/forgot-password", { method: "POST", body: { email: "not-an-email" } });
+  assert.equal(bad.status, 400);
+  assert.match(bad.json.error, /valid email/);
+  // This deployment has no Firebase config, so there is no email sender:
+  // the API says so plainly instead of pretending an email was sent.
+  const ok = await req("/api/auth/forgot-password", { method: "POST", body: { email: `reset-${uniq()}@example.com` } });
+  assert.equal(ok.status, 400);
+  assert.match(ok.json.error, /not available in this deployment/);
+});
+
 test("pages render: home, login, dashboard redirects when signed out", async () => {
   const home = await req("/");
   assert.equal(home.status, 200);
