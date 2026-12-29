@@ -67,8 +67,9 @@ greenScore  = round(100 × (0.5 × costScore/100 + 0.5 × carbonScore/100))
   whether a window wins on price, on carbon, or on both.
 - The 50/50 weighting is deliberate and visible: a window that is cheapest
   but dirtiest and a window that is cleanest but priciest can tie — the tie
-  is broken by lower cost, then earliest start. The trade-off is shown on the
-  workload page (cheapest window vs greenest window vs chosen window).
+  is broken by lower cost, then lower CO₂, then earliest start. The
+  trade-off is shown on the workload page (cheapest window vs greenest
+  window vs chosen window).
 - Scores are **absolute improvement over running now, not a ranking
   against the other candidates**: a Green Score of 0 means scheduling gains
   nothing over running now, and 100 would mean free and zero-carbon (the
@@ -97,7 +98,7 @@ candidates = for each hour start t in [nowRoundedUp, deadline − duration]:
 ```
 
 The winner is the highest Green Score; ties break to lowest cost, then
-earliest start. The API returns up to 60 windows, best first
+lowest CO₂, then earliest start. The API returns up to 60 windows, best first
 (`GET /api/windows?workloadId=…`).
 
 Complexity: at most (deadline window in hours) × (live regions) candidates —

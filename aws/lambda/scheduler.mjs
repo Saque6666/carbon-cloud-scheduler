@@ -17,7 +17,7 @@
 //    at 0, so a window that is worse than running now scores 0 on that
 //    axis). A window that saves nothing over running now scores 0 —
 //    never 100. The highest Green Score wins; ties break to the lower
-//    cost, then the earlier start.
+//    cost, then the lower CO2, then the earlier start.
 //
 // Input event:
 //   {
@@ -231,11 +231,12 @@ export const handler = async (event = {}) => {
     c.greenScore = Math.round(100 * (0.5 * costScore + 0.5 * carbonScore));
   }
 
-  // ---- pick the winner: max Green Score, then lower cost, then earlier ---
+  // ---- pick the winner: max Green Score, then lower cost, then lower CO2, then earlier ---
   candidates.sort(
     (a, b) =>
       b.greenScore - a.greenScore ||
       a.costUSD - b.costUSD ||
+      a.co2Grams - b.co2Grams ||
       new Date(a.startISO) - new Date(b.startISO),
   );
   const best = candidates[0];

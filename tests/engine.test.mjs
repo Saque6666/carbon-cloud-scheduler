@@ -155,7 +155,7 @@ test("candidate windows exclude regions with no live data", () => {
   assert.deepEqual(candidateWindows(deferrable(), { now: NOW, overrides: {} }), []);
 });
 
-test("window selection picks the greenest window, tie-broken by lower cost then earlier start", () => {
+test("window selection picks the greenest window, tie-broken by lower cost, then lower CO2, then earlier start", () => {
   const wins = candidateWindows(deferrable(), { now: NOW, overrides: FULL_OVERRIDES });
   const best = pickBestWindow(deferrable(), { now: NOW, overrides: FULL_OVERRIDES });
   assert.equal(best.startISO, wins[0].startISO);
@@ -165,6 +165,9 @@ test("window selection picks the greenest window, tie-broken by lower cost then 
   const top = wins.filter((w) => w.greenScore === maxScore);
   const minCost = Math.min(...top.map((w) => w.cost));
   assert.equal(best.cost, minCost);
+  const cheapest = top.filter((w) => w.cost === minCost);
+  const minCo2 = Math.min(...cheapest.map((w) => w.co2G));
+  assert.equal(best.co2G, minCo2);
 });
 
 test("deadline rejection: deferrable workload whose deadline is before now + duration", () => {

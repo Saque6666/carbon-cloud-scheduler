@@ -292,11 +292,16 @@ export function candidateWindows(workload, { now = new Date(), overrides = {}, p
     c.carbonScore = s.carbonScore;
   }
   candidates.baseline = baseline;
-  // Best first: highest Green Score, then lowest cost, then earliest start.
+  // Best first: highest Green Score, then lowest cost, then lowest CO₂,
+  // then earliest start. The CO₂ tie-break matters when every candidate
+  // scores 0 (nothing beats running now): among equal-cost windows the
+  // cleanest still wins, so the engine never moves a job somewhere dirtier
+  // than running now when a cleaner equal-cost window exists.
   candidates.sort(
     (a, b) =>
       b.greenScore - a.greenScore ||
       a.cost - b.cost ||
+      a.co2G - b.co2G ||
       new Date(a.startISO) - new Date(b.startISO)
   );
   return candidates;
