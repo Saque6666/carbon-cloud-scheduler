@@ -223,9 +223,12 @@
     var proj = mat4Perspective(0.6, logo.aspect, 0.1, 20);
     var view = mat4Translate(0, 0, -3.1);
     var vp = mat4Multiply(proj, view);
-    // Slow turntable: gentle Y rotation with a fixed tilt, hands tick like a clock.
+    // Turntable: a continuous rotation that is unmistakable between any two
+    // screenshots seconds apart (full turn ≈ 12.6 s), with the hands ticking
+    // like a clock. The previous slow oscillation (±0.55 rad over 52 s) read
+    // as static in screenshots minutes apart.
     var tilt = mat4RotateX(0.32);
-    var spin = mat4RotateY(Math.sin(t * 0.00012) * 0.55);
+    var spin = mat4RotateY(t * 0.0005);
     var rot = mat4Multiply(tilt, spin); // rotation only (for normals + vWorld)
     var base = mat4Multiply(vp, rot); // full clip transform
     var minAngle = -((t * 0.001) % (Math.PI * 2));

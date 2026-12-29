@@ -353,14 +353,22 @@ async function apiAuthSignup(req, res) {
       id: fbAuth.uid, name, email, defaultRegion, timezone,
       createdAt: new Date().toISOString(), seeded: false, emailVerified: false,
     };
-    await writeCollection("users", { [user.id]: user });
-    // Verification email is best-effort here; the user can resend it from
-    // Settings. A failure to send must not fail the signup.
-    try { await fbSendVerification(fbAuth.idToken); } catch { /* resend available */ }
-    const token = await createSession(user.id, fbAuth);
-    await seedIfNeeded(user.id);
-    res.writeHead(201, { "Content-Type": "application/json", "Set-Cookie": sessionCookie(token) });
-    res.end(JSON.stringify({ user: publicUser(user) }));
+    // The Firebase account already exists from here on. If the profile
+    // write or the session fails, say so truthfully — the user can log in
+    // (login rebuilds a missing profile) — instead of a bare "Server error"
+    // that hides a created account.
+    try {
+      await writeCollection("users", { [user.id]: user });
+      // Verification email is best-effort here; the user can resend it from
+      // Settings. A failure to send must not fail the signup.
+      try { await fbSendVerification(fbAuth.idToken); } catch { /* resend available */ }
+      const token = await createSession(user.id, fbAuth);
+      await seedIfNeeded(user.id);
+      res.writeHead(201, { "Content-Type": "application/json", "Set-Cookie": sessionCookie(token) });
+      res.end(JSON.stringify({ user: publicUser(user) }));
+    } catch {
+      return err(res, 500, "Your account was created, but we couldn't start your session. Please log in.");
+    }
     return;
   }
   const users = await readCollection("users");
@@ -370,11 +378,15 @@ async function apiAuthSignup(req, res) {
     defaultRegion, timezone, createdAt: new Date().toISOString(), seeded: false,
   };
   users[user.id] = user;
-  await writeCollection("users", users);
-  const token = await createSession(user.id, null);
-  await seedIfNeeded(user.id);
-  res.writeHead(201, { "Content-Type": "application/json", "Set-Cookie": sessionCookie(token) });
-  res.end(JSON.stringify({ user: publicUser(user) }));
+  try {
+    await writeCollection("users", users);
+    const token = await createSession(user.id, null);
+    await seedIfNeeded(user.id);
+    res.writeHead(201, { "Content-Type": "application/json", "Set-Cookie": sessionCookie(token) });
+    res.end(JSON.stringify({ user: publicUser(user) }));
+  } catch {
+    return err(res, 500, "Your account was created, but we couldn't start your session. Please log in.");
+  }
 }
 
 async function apiAuthLogin(req, res) {
@@ -401,24 +413,31 @@ async function apiAuthLogin(req, res) {
     enterFirebaseContext({ uid: fbAuth.uid, idToken: fbAuth.idToken });
     let info = null;
     try { info = await fbLookup(fbAuth.idToken); } catch { /* verified flag stays as stored */ }
-    const users = await readCollection("users");
-    let user = users[fbAuth.uid];
-    if (!user) {
-      // Account exists in Firebase but has no profile yet (e.g. created
-      // before this backend): build a minimal profile from the Firebase record.
-      user = {
-        id: fbAuth.uid, name: email.split("@")[0], email,
-        defaultRegion: "ap-southeast-1", timezone: "UTC", createdAt: new Date().toISOString(),
-        seeded: false, emailVerified: Boolean(info?.emailVerified),
-      };
-    } else if (info) {
-      user = { ...user, emailVerified: Boolean(info.emailVerified) };
+    // The password already checked out with Firebase from here on. If the
+    // profile write or the session fails, say so truthfully instead of a
+    // bare "Server error" — the user is authenticated and can simply retry.
+    try {
+      const users = await readCollection("users");
+      let user = users[fbAuth.uid];
+      if (!user) {
+        // Account exists in Firebase but has no profile yet (e.g. created
+        // before this backend): build a minimal profile from the Firebase record.
+        user = {
+          id: fbAuth.uid, name: email.split("@")[0], email,
+          defaultRegion: "ap-southeast-1", timezone: "UTC", createdAt: new Date().toISOString(),
+          seeded: false, emailVerified: Boolean(info?.emailVerified),
+        };
+      } else if (info) {
+        user = { ...user, emailVerified: Boolean(info.emailVerified) };
+      }
+      await writeCollection("users", { [user.id]: user });
+      const token = await createSession(user.id, fbAuth);
+      await seedIfNeeded(user.id);
+      res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": sessionCookie(token) });
+      res.end(JSON.stringify({ user: publicUser(user) }));
+    } catch {
+      return err(res, 500, "Login succeeded, but we couldn't save your session. Please try again.");
     }
-    await writeCollection("users", { [user.id]: user });
-    const token = await createSession(user.id, fbAuth);
-    await seedIfNeeded(user.id);
-    res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": sessionCookie(token) });
-    res.end(JSON.stringify({ user: publicUser(user) }));
     return;
   }
   const users = await readCollection("users");
@@ -427,10 +446,14 @@ async function apiAuthLogin(req, res) {
     return err(res, 401, "Incorrect email or password");
   }
   rateLimitReset(loginKey);
-  const token = await createSession(user.id, null);
-  await seedIfNeeded(user.id);
-  res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": sessionCookie(token) });
-  res.end(JSON.stringify({ user: publicUser(user) }));
+  try {
+    const token = await createSession(user.id, null);
+    await seedIfNeeded(user.id);
+    res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": sessionCookie(token) });
+    res.end(JSON.stringify({ user: publicUser(user) }));
+  } catch {
+    return err(res, 500, "Login succeeded, but we couldn't save your session. Please try again.");
+  }
 }
 
 async function apiAuthLogout(req, res) {
@@ -995,10 +1018,11 @@ async function serveStatic(req, res, pathname) {
 
 // --- Router ----------------------------------------------------------------
 export function createServer() {
-  // The dispatch is async; a bare `return apiXxx(...)` inside the handler
-  // would otherwise let a rejection escape the inner try/catch and crash
-  // the process (unhandled rejection). This outer catch turns any such
-  // rejection into a 500 instead of taking the server down.
+  // The dispatch is async; every handler call is awaited, so a rejection
+  // lands in the catch below with its real message instead of escaping to
+  // the outer catch in createServer, which can only answer "Server error".
+  // (A bare `return apiXxx(...)` without await used to do exactly that —
+  // it hid every production auth failure behind a generic toast.)
   return http.createServer((req, res) => {
     handleRequest(req, res).catch((e) => {
       console.error(e);
@@ -1017,10 +1041,10 @@ async function handleRequest(req, res) {
       const method = req.method;
 
       // Health + auth APIs (public)
-      if (pathname === "/api/health" && method === "GET") return apiHealth(req, res);
-      if (pathname === "/api/auth/signup" && method === "POST") return apiAuthSignup(req, res);
-      if (pathname === "/api/auth/login" && method === "POST") return apiAuthLogin(req, res);
-      if (pathname === "/api/auth/logout" && method === "POST") return apiAuthLogout(req, res);
+      if (pathname === "/api/health" && method === "GET") return await apiHealth(req, res);
+      if (pathname === "/api/auth/signup" && method === "POST") return await apiAuthSignup(req, res);
+      if (pathname === "/api/auth/login" && method === "POST") return await apiAuthLogin(req, res);
+      if (pathname === "/api/auth/logout" && method === "POST") return await apiAuthLogout(req, res);
       // Contact form is public: visitors are not signed in. (It was inside
       // the authenticated block before; logged-out submissions failed 401.)
       if (pathname === "/api/contact" && method === "POST") {
@@ -1045,74 +1069,77 @@ async function handleRequest(req, res) {
       if (pathname.startsWith("/api/")) {
         const auth = await requireAuth(req, res);
         if (!auth) return;
-        if (pathname === "/api/auth/me" && method === "GET") return apiAuthMe(req, res, auth);
-        if (pathname === "/api/auth/me" && method === "PUT") return apiProfileUpdate(req, res, auth);
-        if (pathname === "/api/auth/change-password" && method === "POST") return apiAuthChangePassword(req, res);
-        if (pathname === "/api/auth/resend-verification" && method === "POST") return apiAuthResendVerification(req, res);
-        if (pathname === "/api/auth/delete-account" && method === "POST") return apiAuthDeleteAccount(req, res);
-        if (pathname === "/api/workloads" && method === "GET") return apiWorkloadsList(req, res, auth);
-        if (pathname === "/api/workloads" && method === "POST") return apiWorkloadsCreate(req, res, auth);
-        if (pathname === "/api/windows" && method === "GET") return apiWindows(req, res, auth, url);
-        if (pathname === "/api/budgets" && method === "GET") return apiBudgetsGet(req, res, auth);
-        if (pathname === "/api/budgets" && method === "PUT") return apiBudgetsPut(req, res, auth);
-        if (pathname === "/api/alerts" && method === "GET") return apiAlertsList(req, res, auth);
-        if (pathname === "/api/dashboard" && method === "GET") return apiDashboard(req, res, auth);
-        if (pathname === "/api/export" && method === "GET") return apiExport(req, res, auth);
-        if (pathname === "/api/export.csv" && method === "GET") return apiExportCsv(req, res, auth);
-        if (pathname === "/api/audit" && method === "GET") return apiAuditList(req, res, auth);
-        if (pathname === "/api/org" && method === "GET") return apiOrgGet(req, res, auth);
-        if (pathname === "/api/org" && method === "PUT") return apiOrgPut(req, res, auth);
-        if (pathname === "/api/settings/reset-sample" && method === "POST") return apiResetSample(req, res, auth);
+        if (pathname === "/api/auth/me" && method === "GET") return await apiAuthMe(req, res, auth);
+        if (pathname === "/api/auth/me" && method === "PUT") return await apiProfileUpdate(req, res, auth);
+        if (pathname === "/api/auth/change-password" && method === "POST") return await apiAuthChangePassword(req, res);
+        if (pathname === "/api/auth/resend-verification" && method === "POST") return await apiAuthResendVerification(req, res);
+        if (pathname === "/api/auth/delete-account" && method === "POST") return await apiAuthDeleteAccount(req, res);
+        if (pathname === "/api/workloads" && method === "GET") return await apiWorkloadsList(req, res, auth);
+        if (pathname === "/api/workloads" && method === "POST") return await apiWorkloadsCreate(req, res, auth);
+        if (pathname === "/api/windows" && method === "GET") return await apiWindows(req, res, auth, url);
+        if (pathname === "/api/budgets" && method === "GET") return await apiBudgetsGet(req, res, auth);
+        if (pathname === "/api/budgets" && method === "PUT") return await apiBudgetsPut(req, res, auth);
+        if (pathname === "/api/alerts" && method === "GET") return await apiAlertsList(req, res, auth);
+        if (pathname === "/api/dashboard" && method === "GET") return await apiDashboard(req, res, auth);
+        if (pathname === "/api/export" && method === "GET") return await apiExport(req, res, auth);
+        if (pathname === "/api/export.csv" && method === "GET") return await apiExportCsv(req, res, auth);
+        if (pathname === "/api/audit" && method === "GET") return await apiAuditList(req, res, auth);
+        if (pathname === "/api/org" && method === "GET") return await apiOrgGet(req, res, auth);
+        if (pathname === "/api/org" && method === "PUT") return await apiOrgPut(req, res, auth);
+        if (pathname === "/api/settings/reset-sample" && method === "POST") return await apiResetSample(req, res, auth);
         const wlMatch = pathname.match(/^\/api\/workloads\/([^/]+)(\/schedule|\/complete)?$/);
         if (wlMatch) {
           const [, id, action] = wlMatch;
-          if (!action && method === "GET") return apiWorkloadGet(req, res, auth, id);
-          if (!action && method === "PUT") return apiWorkloadUpdate(req, res, auth, id);
-          if (!action && method === "DELETE") return apiWorkloadDelete(req, res, auth, id);
-          if (action === "/schedule" && method === "POST") return apiWorkloadSchedule(req, res, auth, id);
-          if (action === "/complete" && method === "POST") return apiWorkloadComplete(req, res, auth, id);
+          if (!action && method === "GET") return await apiWorkloadGet(req, res, auth, id);
+          if (!action && method === "PUT") return await apiWorkloadUpdate(req, res, auth, id);
+          if (!action && method === "DELETE") return await apiWorkloadDelete(req, res, auth, id);
+          if (action === "/schedule" && method === "POST") return await apiWorkloadSchedule(req, res, auth, id);
+          if (action === "/complete" && method === "POST") return await apiWorkloadComplete(req, res, auth, id);
         }
         const alMatch = pathname.match(/^\/api\/alerts\/([^/]+)\/read$/);
-        if (alMatch && method === "POST") return apiAlertRead(req, res, auth, alMatch[1]);
+        if (alMatch && method === "POST") return await apiAlertRead(req, res, auth, alMatch[1]);
         return err(res, 404, "API route not found");
       }
 
       // Static assets
       if (pathname === "/favicon.svg" || pathname === "/manifest.json" || pathname === "/sw.js" ||
           pathname === "/style.css" || pathname === "/app.js" || pathname === "/logo3d.js" || pathname.startsWith("/icons/")) {
-        return serveStatic(req, res, pathname);
+        return await serveStatic(req, res, pathname);
       }
 
       // Pages
       if (method !== "GET") return err(res, 404, "Not found");
       switch (pathname) {
         case "/":
-          return renderPage(req, res, "home", "Carbon-aware cloud workload scheduling",
+          return await renderPage(req, res, "home", "Carbon-aware cloud workload scheduling",
             pages.home(await homeSnapshot()));
-        case "/signup": return renderPage(req, res, "signup", "Create account", pages.signup());
-        case "/login": return renderPage(req, res, "login", "Log in", pages.login());
-        case "/dashboard": return renderPage(req, res, "dashboard", "Dashboard", pages.dashboard(), { authRequired: true });
-        case "/workloads": return renderPage(req, res, "workloads", "Workloads", pages.workloads(), { authRequired: true });
-        case "/schedule": return renderPage(req, res, "schedule", "Schedule / Queue", pages.schedule(), { authRequired: true });
-        case "/budgets": return renderPage(req, res, "budgets", "Budgets", pages.budgets(), { authRequired: true });
-        case "/alerts": return renderPage(req, res, "alerts", "Alerts", pages.alerts(), { authRequired: true });
-        case "/history": return renderPage(req, res, "history", "History", pages.history(), { authRequired: true });
-        case "/settings": return renderPage(req, res, "settings", "Settings", pages.settings(), { authRequired: true });
-        case "/privacy": return renderPage(req, res, "privacy", "Privacy Policy", pages.privacy());
-        case "/terms": return renderPage(req, res, "terms", "Terms of Service", pages.terms());
-        case "/contact": return renderPage(req, res, "contact", "Contact & About", pages.contact());
+        case "/signup": return await renderPage(req, res, "signup", "Create account", pages.signup());
+        case "/login": return await renderPage(req, res, "login", "Log in", pages.login());
+        case "/dashboard": return await renderPage(req, res, "dashboard", "Dashboard", pages.dashboard(), { authRequired: true });
+        case "/workloads": return await renderPage(req, res, "workloads", "Workloads", pages.workloads(), { authRequired: true });
+        case "/schedule": return await renderPage(req, res, "schedule", "Schedule / Queue", pages.schedule(), { authRequired: true });
+        case "/budgets": return await renderPage(req, res, "budgets", "Budgets", pages.budgets(), { authRequired: true });
+        case "/alerts": return await renderPage(req, res, "alerts", "Alerts", pages.alerts(), { authRequired: true });
+        case "/history": return await renderPage(req, res, "history", "History", pages.history(), { authRequired: true });
+        case "/settings": return await renderPage(req, res, "settings", "Settings", pages.settings(), { authRequired: true });
+        case "/privacy": return await renderPage(req, res, "privacy", "Privacy Policy", pages.privacy());
+        case "/terms": return await renderPage(req, res, "terms", "Terms of Service", pages.terms());
+        case "/contact": return await renderPage(req, res, "contact", "Contact & About", pages.contact());
         default: {
           const detail = pathname.match(/^\/workloads\/([^/]+)$/);
           if (detail) {
-            return renderPage(req, res, "workload-detail", "Workload",
+            return await renderPage(req, res, "workload-detail", "Workload",
               pages.workloadDetail(detail[1]), { authRequired: true });
           }
           return sendHtml(res, 404, layout({ title: "Page not found", body: `<section class="page-head"><h1>Page not found</h1><p class="muted">That page does not exist. <a href="/">Go home</a></p></section>`, page: "404" }));
         }
       }
     } catch (e) {
+      // Known errors (with a status) carry a human message written for the
+      // user — return it. Unexpected errors get a human message too; the
+      // technical detail stays in the server log, never in a toast.
       console.error(e);
-      if (!res.headersSent) err(res, e.status || 500, e.message || "Server error");
+      if (!res.headersSent) err(res, e.status || 500, e.status ? (e.message || "Request failed") : "Something went wrong on our side. Please try again.");
     }
 }
 

@@ -84,42 +84,72 @@ async function localWrite(collection, data) {
 }
 
 // --- Vercel Blob REST helpers ---------------------------------------------
-async function blobRequest(pathname, { method = "GET", body, headers = {} } = {}) {
-  const token = process.env.BLOB_READ_WRITE_TOKEN;
-  const res = await fetch(`${BLOB_API}${pathname}`, {
-    method,
-    headers: { Authorization: `Bearer ${token}`, ...headers },
-    body,
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`Blob ${method} ${pathname} failed: HTTP ${res.status} ${text.slice(0, 200)}`);
-  }
-  return res;
+// The Blob store is PRIVATE. The REST API defaults to public access, which a
+// private store rejects with 400 ("Cannot use public access on a private
+// store") — that 400 broke every login and signup in production, because
+// sessions live in Blob (createSession writes sessions.json). The calls below
+// match the @vercel/blob 2.9.0 SDK, verified from its published source:
+//   PUT  https://blob.vercel-storage.com/?pathname=<key>
+//        headers: Authorization: Bearer <token>, x-api-version: 13,
+//        x-vercel-blob-access: private, x-add-random-suffix: 0,
+//        x-allow-overwrite: 1 (sessions.json is rewritten on every login),
+//        x-content-type: application/json
+//   GET  https://<storeId>.private.blob.vercel-storage.com/<key>?cache=0
+//        header: Authorization: Bearer <token>
+//        (storeId is the 4th "_"-segment of the read-write token, as the SDK
+//        parses it; cache=0 keeps session reads fresh.)
+// A public store would have silently published sessions.json — which holds
+// live Firebase refresh tokens — so the store stays private and the client
+// declares private access on every call.
+const BLOB_API_VERSION = "13";
+
+export function blobStoreId() {
+  const token = process.env.BLOB_READ_WRITE_TOKEN || "";
+  const parts = token.split("_");
+  return parts.length >= 4 ? parts[3] : "";
 }
 
-async function blobPut(key, data) {
-  const res = await blobRequest(`/${key}`, {
+function blobRequestError(method, key, status, text) {
+  return new Error(`Blob ${method} ${key} failed: HTTP ${status} ${text.slice(0, 200)}`);
+}
+
+export async function blobPut(key, data) {
+  const url = `${BLOB_API}/?pathname=${encodeURIComponent(key)}`;
+  const res = await fetch(url, {
     method: "PUT",
     headers: {
-      "x-api-version": "7",
-      "Content-Type": "application/json",
+      Authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}`,
+      "x-api-version": BLOB_API_VERSION,
+      "x-vercel-blob-access": "private",
       "x-add-random-suffix": "0",
+      "x-allow-overwrite": "1",
+      "x-content-type": "application/json",
+      "Content-Type": "application/json",
     },
     body: JSON.stringify(data),
   });
-  const json = await res.json();
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw blobRequestError("PUT", key, res.status, text);
+  }
+  const json = await res.json().catch(() => ({}));
   return json.url;
 }
 
-async function blobGet(key) {
-  const res = await fetch(`${BLOB_API}/${key}`, {
-    headers: { Authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}` },
+export async function blobGet(key) {
+  const token = process.env.BLOB_READ_WRITE_TOKEN;
+  const storeId = blobStoreId();
+  const path = key.split("/").map(encodeURIComponent).join("/");
+  const url = storeId
+    ? `https://${storeId}.private.blob.vercel-storage.com/${path}?cache=0`
+    : `${BLOB_API}/${key}`;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${token}` },
   });
   if (res.status === 404) return {};
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(`Blob GET ${key} failed: HTTP ${res.status} ${text.slice(0, 200)}`);
+    throw blobRequestError("GET", key, res.status, text);
   }
   return res.json();
 }

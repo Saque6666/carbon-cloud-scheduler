@@ -539,19 +539,33 @@ function initLogout() {
 function initInstall() {
   let deferred = null;
   const banner = document.getElementById("install-banner");
+  // A dismissal sticks for 30 days — the banner must not reappear on every
+  // page load after the user said "Not now".
+  const DISMISSED_KEY = "carbonshift-install-dismissed";
+  const DISMISS_DAYS = 30;
+  function dismissedRecently() {
+    try {
+      const at = Number(localStorage.getItem(DISMISSED_KEY) || 0);
+      return at > 0 && Date.now() - at < DISMISS_DAYS * 24 * 3600_000;
+    } catch { return false; }
+  }
+  function dismiss() {
+    try { localStorage.setItem(DISMISSED_KEY, String(Date.now())); } catch { /* private mode */ }
+    if (banner) banner.hidden = true;
+  }
   window.addEventListener("beforeinstallprompt", (e) => {
     e.preventDefault();
     deferred = e;
-    if (banner) banner.hidden = false;
+    if (banner && !dismissedRecently()) banner.hidden = false;
   });
   document.getElementById("install-btn")?.addEventListener("click", async () => {
     if (!deferred) return;
     deferred.prompt();
     await deferred.userChoice;
     deferred = null;
-    if (banner) banner.hidden = true;
+    dismiss();
   });
-  document.getElementById("install-dismiss")?.addEventListener("click", () => { if (banner) banner.hidden = true; });
+  document.getElementById("install-dismiss")?.addEventListener("click", dismiss);
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
   }

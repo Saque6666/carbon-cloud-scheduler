@@ -111,11 +111,11 @@ main.wrap { padding-top: 28px; padding-bottom: 64px; min-height: 60vh; }
 .cta-band { background: var(--ink); color: var(--paper); border-radius: 16px; padding: 32px; border: 1px solid var(--gold); }
 .cta-band h2 { color: var(--paper); }
 .cta-band p { color: #d8d2c2; }
-.table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+.table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; table-layout: fixed; }
 /* Tables scroll inside their wrapper on small screens — the page never scrolls sideways. */
 .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: var(--radius); }
 .table-wrap .table { min-width: 620px; }
-.table th, .table td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); font-size: 0.95rem; }
+.table th, .table td { text-align: left; padding: 8px; border-bottom: 1px solid var(--line); font-size: 0.85rem; overflow-wrap: anywhere; }
 .table th { background: var(--ink); color: var(--paper); }
 .table tr:last-child td { border-bottom: none; }
 .table .num { text-align: right; font-variant-numeric: tabular-nums; }
@@ -175,6 +175,10 @@ main.wrap { padding-top: 28px; padding-bottom: 64px; min-height: 60vh; }
 .prose { max-width: 760px; }
 .prose h2 { margin-top: 28px; }
 .install-banner { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--ink); color: var(--paper); border: 1px solid var(--gold); border-radius: 10px; padding: 12px 16px; display: flex; gap: 10px; align-items: center; z-index: 100; box-shadow: 0 8px 24px rgba(0,0,0,0.3); max-width: 92vw; flex-wrap: wrap; }
+/* The banner is dark, so the ghost button needs light text — the default
+   dark-on-light ghost colour was invisible here (empty bordered box). */
+.install-banner .btn-ghost { color: var(--paper); border-color: #6b675c; }
+.install-banner .btn-ghost:hover { background: #2a2a2a; color: var(--paper); }
 .toast { position: fixed; bottom: 16px; right: 16px; background: var(--ink); color: var(--paper); border: 1px solid var(--gold); border-radius: 8px; padding: 12px 16px; z-index: 100; opacity: 0; pointer-events: none; transition: opacity 0.2s; max-width: 90vw; }
 .toast.show { opacity: 1; }
 .window-best { border: 2px solid var(--gold); background: var(--gold-soft); }

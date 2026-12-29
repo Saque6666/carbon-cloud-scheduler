@@ -31,9 +31,10 @@ function priceTableSection() {
       const label = meta ? `${t} · ${meta.vcpus} vCPU · ${meta.memoryGiB} GiB` : t;
       return `<tr><td>${label}</td>${cells}</tr>`;
     }).join("");
-    const heads = Object.values(REGIONS).map((r) => `<th>${r.label}</th>`).join("");
+    const heads = Object.values(REGIONS).map((r) => `<th>${r.name}</th>`).join("");
+    const colgroup = `<colgroup><col style="width:190px">${Object.keys(REGIONS).map(() => "<col>").join("")}</colgroup>`;
     return `<p class="muted">On-demand Linux prices (USD per instance-hour) from the AWS Price List bulk data, fetched ${date}. Carbon intensity is live grid data only — regions without a live feed are never scheduled on invented numbers.</p>
-<div class="table-wrap"><table class="table"><thead><tr><th>Instance type</th>${heads}</tr></thead><tbody>${rows}</tbody></table></div>
+<div class="table-wrap"><table class="table">${colgroup}<thead><tr><th>Instance type</th>${heads}</tr></thead><tbody>${rows}</tbody></table></div>
 <p class="muted small">Source: AWS Price List Service — https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/index.json. Energy use: 0.4 kWh per compute-hour. Prices change; re-fetch the table to refresh them.</p>`;
   } catch {
     return `<p class="muted">The real AWS price table could not be loaded. Prices are unavailable — CarbonShift will not schedule on invented numbers.</p>`;
@@ -66,7 +67,7 @@ export const HERO_ART = `<svg class="hero-art" viewBox="0 0 520 300" role="img" 
 <path d="M60 250h400" stroke="#C9A227" stroke-width="1.5"/>
 <path d="M60 250l40-18 40 8 40-26 40 10 40-22 40 6 40-16 40 4 40-10" fill="none" stroke="#D4AF37" stroke-width="2.5"/>
 <circle cx="420" cy="196" r="5" fill="#D4AF37"/>
-<text x="60" y="278" fill="#8a8a8a" font-size="11">Carbon intensity falls at midday — CarbonShift moves deferrable work there.</text>
+<text x="60" y="278" fill="#8a8a8a" font-size="11" textLength="440" lengthAdjust="spacingAndGlyphs">Carbon intensity falls at midday — work moves there.</text>
 </svg>`;
 
 export const EMPTY_ART = `<svg class="empty-art" viewBox="0 0 200 120" role="img" aria-label="No workloads yet"><rect x="10" y="10" width="180" height="100" rx="12" fill="#111" stroke="#C9A227"/><circle cx="100" cy="52" r="26" fill="none" stroke="#D4AF37" stroke-width="2"/><path d="M100 36v16l11 7" fill="none" stroke="#D4AF37" stroke-width="2.5" stroke-linecap="round"/><text x="100" y="100" text-anchor="middle" fill="#FAF9F6" font-size="12">Nothing scheduled yet</text></svg>`;
