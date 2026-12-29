@@ -250,7 +250,12 @@ function sumBy(lines, keyFn) {
     if (!key) continue;
     out[key] = round2((out[key] || 0) + (l.billedCost || 0));
   }
-  return Object.fromEntries(Object.entries(out).sort((a, b) => b[1] - a[1]));
+  const billed = round2(lines.reduce((s, l) => s + (l.billedCost || 0), 0));
+  // Arrays, not maps: the frontend renders these with .map() — an object
+  // here used to throw "rows.map is not a function" on the Explorer page.
+  return Object.entries(out)
+    .sort((a, b) => b[1] - a[1])
+    .map(([name, cost]) => ({ name, cost, pct: billed > 0 ? round2((cost / billed) * 100) : 0 }));
 }
 
 function freshnessFromMeta(meta) {
@@ -337,8 +342,18 @@ export function allocateCosts(lines, workloads) {
   const totalUsd = round2(billedUsd + workloadUsd);
   const unallocatedUsd = round2(unallocatedBilled + unallocatedWorkload);
   const allocatedUsd = round2(totalUsd - unallocatedUsd);
+  // Arrays, not maps: the Allocation page renders these with .map() — an
+  // object here used to throw "rows.map is not a function" there too.
   const sortDesc = (map) =>
-    Object.fromEntries(Object.entries(map).sort((a, b) => b[1].totalUsd - a[1].totalUsd));
+    Object.entries(map)
+      .sort((a, b) => b[1].totalUsd - a[1].totalUsd)
+      .map(([name, v]) => ({
+        name,
+        cost: v.totalUsd,
+        billedUsd: v.billedUsd,
+        workloadUsd: v.workloadUsd,
+        pct: totalUsd > 0 ? round2((v.totalUsd / totalUsd) * 100) : 0,
+      }));
   return {
     byTeam: sortDesc(byTeam),
     byProject: sortDesc(byProject),
@@ -347,6 +362,8 @@ export function allocateCosts(lines, workloads) {
       billedUsd: unallocatedBilled,
       workloadUsd: unallocatedWorkload,
       totalUsd: unallocatedUsd,
+      // `cost` is the alias the Allocation page reads.
+      cost: unallocatedUsd,
       pct: totalUsd > 0 ? round2((unallocatedUsd / totalUsd) * 100) : 0,
     },
     totals: { billedUsd, workloadUsd, totalUsd, allocatedUsd },

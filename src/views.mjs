@@ -32,6 +32,18 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
+// Human-readable UTC timestamp for server-rendered text: "30 Dec 2026,
+// 05:51 UTC". Never render a raw ISO string in the UI.
+function fmtDateUTC(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: "UTC", day: "numeric", month: "short", year: "numeric",
+    hour: "2-digit", minute: "2-digit", hour12: false,
+  }).format(d) + " UTC";
+}
+
 // Real AWS price table section for the home page. Built from the extracted
 // AWS Price List table — never hand-written numbers.
 function priceTableSection() {
@@ -255,18 +267,24 @@ export function recommendationCard(rec) {
     ? `<svg class="rec-curve-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Forecast carbon intensity curve, chosen slot highlighted"><polyline points="${line}" fill="none" stroke="#1A1A1A" stroke-width="1.5"/>${pts.map((p) => `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${p.chosen ? 5 : 2.5}" fill="${p.chosen ? "#C9A227" : "#8A8A8A"}"/>`).join("")}${chosenPt ? `<line x1="${chosenPt.x.toFixed(1)}" y1="${pad}" x2="${chosenPt.x.toFixed(1)}" y2="${H - pad}" stroke="#C9A227" stroke-width="1.5" stroke-dasharray="3 3"/>` : ""}</svg>`
     : `<p class="muted small">No forecast curve available for this recommendation.</p>`;
   const history = Array.isArray(r.statusHistory) && r.statusHistory.length
-    ? `<ul class="status-history">${r.statusHistory.map((h) => `<li>${esc(h.at || "")} — ${esc(h.status || "")}${h.note ? ` — ${esc(h.note)}` : ""}</li>`).join("")}</ul>`
+    ? `<ul class="status-history">${r.statusHistory.map((h) => `<li>${esc(fmtDateUTC(h.at))} — ${esc(h.status || h.action || "")}${h.note ? ` — ${esc(h.note)}` : ""}</li>`).join("")}</ul>`
     : `<p class="muted small">No status history yet.</p>`;
+  const zeroNote = r.zeroSavingReason
+    ? `<p class="rec-note">${esc(r.zeroSavingReason)}</p>` : "";
+  const curveNote = r.curveFlat && r.curveBasis
+    ? `<p class="muted small">${esc(r.curveBasis)}</p>` : "";
   return `<article class="rec-card" data-workload-id="${esc(r.workloadId || "")}">
 <h3>${esc(r.workloadName || r.workloadId || "Workload")}</h3>
-<p class="workload-meta">${esc(w.region || "")} · ${esc(r.chosenStart || w.startISO || "")}${w.endISO ? ` → ${esc(w.endISO)}` : ""}</p>
+<p class="workload-meta">${esc(w.region || "")} · ${esc(fmtDateUTC(r.chosenStart || w.startISO))}${w.endISO ? ` → ${esc(fmtDateUTC(w.endISO))}` : ""}</p>
 <div class="rec-curve" data-curve>${curveSvg}</div>
+${curveNote}
 <div class="rec-figures">
 <div class="rec-figure"><span class="rec-figure-label">$ saved</span><span class="rec-figure-value" data-money-saved>${typeof r.moneySaved === "number" ? "$" + r.moneySaved.toFixed(2) : "—"}</span></div>
 <div class="rec-figure"><span class="rec-figure-label">kgCO2e saved</span><span class="rec-figure-value" data-co2-saved>${typeof r.co2AvoidedG === "number" ? (r.co2AvoidedG / 1000).toFixed(3) + " kgCO2e" : "—"}</span></div>
 </div>
+${zeroNote}
 <p class="muted small">${esc(r.savingsBasis || "Savings vs running now.")}${r.marginalNote ? ` ${esc(r.marginalNote)}` : ""}</p>
-<p><strong>Deadline:</strong> ${esc(r.deadline || "—")} · <strong>Fallback:</strong> ${esc(r.fallback || "Run now if the forecast fails.")}</p>
+<p><strong>Deadline:</strong> ${esc(fmtDateUTC(r.deadline))} · <strong>Fallback:</strong> ${esc(r.fallback || "Run now if the forecast fails.")}</p>
 <p class="muted small">Confidence: ${esc(r.confidence || "—")} · Owner: ${esc(r.owner || "—")} · Status: ${esc(r.status || "pending")}</p>
 <div class="row-actions">
 <button class="btn btn-gold btn-sm" data-rec-accept="${esc(r.workloadId || "")}">Accept</button>
@@ -512,7 +530,21 @@ ${freshnessLine("freshness-line-allocation")}</section>
 ${freshnessLine("freshness-line-recommendations")}</section>
 <p class="muted small">${GREEN_SCORE_FORMULA}. The Green Score is a secondary composite; the figures that matter are $ saved, kgCO2e saved and deadline compliance.</p>
 <p class="table-actions"><a class="btn btn-outline btn-sm" href="/api/export.csv">Export CSV</a></p>
-<div id="recommendations-list"><p class="muted">Loading…</p></div>`,
+<div id="recommendations-list"><p class="muted">Loading…</p></div>
+<div class="modal-backdrop" id="snooze-modal" hidden role="dialog" aria-modal="true" aria-labelledby="snooze-title">
+<div class="modal-card">
+<h3 id="snooze-title">Snooze recommendation</h3>
+<p>Hide this recommendation until a date you choose.</p>
+<form id="snooze-form" class="form-grid">
+<label>Snooze until<input type="date" name="until" id="snooze-until" required></label>
+<p class="form-error" id="snooze-error" hidden></p>
+<div class="form-actions">
+<button class="btn btn-gold" type="submit">Snooze</button>
+<button class="btn btn-outline" type="button" id="snooze-cancel">Cancel</button>
+</div>
+</form>
+</div>
+</div>`,
 
   budgetsAlerts: () => `
 <section class="page-head"><h1>Budgets &amp; Alerts</h1><p class="muted">Monthly money and carbon budgets, with 50/75/90/100% thresholds and forecast breach alerts — plus every alert on the account.</p>
@@ -569,7 +601,8 @@ ${freshnessLine("freshness-line-settings")}</section>
 <label>Name<input type="text" name="name" id="profile-name" required></label>
 <label>Default region<select name="defaultRegion" id="profile-region">${regionOptions("ap-southeast-1")}</select></label>
 <label>Timezone<select name="timezone" id="profile-timezone">${timezoneOptions("UTC")}</select></label>
-<div class="form-actions"><button class="btn btn-gold" type="submit">Save profile</button></div></form></section>
+<div class="form-actions"><button class="btn btn-gold" type="submit">Save profile</button></div>
+<p class="form-error" id="profile-error" hidden></p></form></section>
 <section class="section"><h2>Organisation</h2>
 <p class="muted">Your company and team. The company name appears on your Overview and in exported reports.</p>
 <form id="org-form" class="form-grid">
@@ -599,7 +632,21 @@ ${freshnessLine("freshness-line-settings")}</section>
 <p class="muted small">Export downloads all of your workloads, budgets, alerts, and history as JSON. Reset example workflows removes all example workflows and re-seeds the original six. Your own workloads are kept.</p></section>
 <section class="section danger-zone"><h2>Delete account</h2>
 <p>This permanently deletes your account, all workloads, budgets, and alerts. This cannot be undone.</p>
-<button class="btn btn-danger" id="delete-account-btn" type="button">Delete my account</button></section>`,
+<button class="btn btn-danger" id="delete-account-btn" type="button">Delete my account</button>
+<div class="modal-backdrop" id="delete-account-modal" hidden role="dialog" aria-modal="true" aria-labelledby="delete-account-title">
+<div class="modal-card">
+<h3 id="delete-account-title">Delete your account?</h3>
+<p>This permanently deletes your account, all workloads, budgets, and alerts. This cannot be undone.</p>
+<form id="delete-account-form" class="form-grid">
+<label>Enter your password to confirm<input type="password" name="password" id="delete-account-password" required autocomplete="current-password"></label>
+<p class="form-error" id="delete-account-error" hidden></p>
+<div class="form-actions">
+<button class="btn btn-danger" type="submit">Delete my account</button>
+<button class="btn btn-outline" type="button" id="delete-account-cancel">Cancel</button>
+</div>
+</form>
+</div>
+</div></section>`,
 
   privacy: () => `
 <section class="page-head"><h1>Privacy Policy</h1><p class="muted">Last updated: 29 December 2026</p></section>

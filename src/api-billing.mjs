@@ -18,7 +18,8 @@
 //     -> 400 on empty file / unrecognised headers (clear message)
 //   GET /api/billing/summary?period=YYYY-MM
 //     -> 200 { period, totals {billed, effective, list},
-//              byService, byRegion, byTeam, byProject,
+//              byService, byRegion, byTeam, byProject — ARRAYS of
+//              {name, cost, pct} (share of billed), sorted desc,
 //              unallocated {cost, pct}, coveragePct, freshness,
 //              invoice {total, diffUsd, reconciled} }
 //   GET /api/billing/lines?period=&team=&region=&service=&limit=&offset=
@@ -26,8 +27,10 @@
 //   GET /api/billing/export?period=&team=&region=&service=
 //     -> 200 text/csv (comment line: methodology + factor note, then header + rows)
 //   GET /api/billing/allocation
-//     -> 200 { byTeam, byProject, byTag, unallocated {billedUsd, workloadUsd,
-//              totalUsd, pct}, totals {billedUsd, workloadUsd, totalUsd,
+//     -> 200 { byTeam, byProject, byTag — ARRAYS of
+//              {name, cost, billedUsd, workloadUsd, pct} sorted desc,
+//              unallocated {billedUsd, workloadUsd, totalUsd, cost, pct},
+//              totals {billedUsd, workloadUsd, totalUsd,
 //              allocatedUsd}, coveragePct, lineCount, workloadCount }
 
 import { readCollection, writeCollection } from "./store.mjs";

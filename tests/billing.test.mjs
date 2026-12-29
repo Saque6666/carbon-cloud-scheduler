@@ -145,9 +145,17 @@ test("Summary: totals, byService/byRegion, unallocated and coverage", () => {
   const { lines } = parseBillingCsv(FOCUS_CSV);
   const s = summarizeLines(lines, {});
   assert.deepEqual(s.totals, { billed: 17.75, effective: 16.25, list: 19.25 });
-  assert.deepEqual(s.byService, { AmazonEC2: 12.5, AmazonS3: 5.25 });
-  assert.deepEqual(s.byRegion, { "eu-west-2": 12.5, "eu-west-3": 5.25 });
-  assert.deepEqual(s.byTeam, { platform: 10.5 });
+  // Breakdowns are arrays ({name, cost, pct}) — the Explorer renders them
+  // with .map(); an object here threw "rows.map is not a function".
+  assert.deepEqual(s.byService, [
+    { name: "AmazonEC2", cost: 12.5, pct: 70.42 },
+    { name: "AmazonS3", cost: 5.25, pct: 29.58 },
+  ]);
+  assert.deepEqual(s.byRegion, [
+    { name: "eu-west-2", cost: 12.5, pct: 70.42 },
+    { name: "eu-west-3", cost: 5.25, pct: 29.58 },
+  ]);
+  assert.deepEqual(s.byTeam, [{ name: "platform", cost: 10.5, pct: 59.15 }]);
   assert.deepEqual(s.unallocated, { cost: 7.25, pct: 40.85 });
   assert.equal(s.coveragePct, 59.15);
   assert.equal(s.freshness.status, "never");
@@ -162,10 +170,12 @@ test("Allocation: lines + scheduled workload costs by team/project/tag", () => {
   ];
   const a = allocateCosts(lines, workloads);
   assert.deepEqual(a.totals, { billedUsd: 17.75, workloadUsd: 10, totalUsd: 27.75, allocatedUsd: 14.5 });
-  assert.deepEqual(a.byTeam.platform, { billedUsd: 10.5, workloadUsd: 4, totalUsd: 14.5 });
-  assert.deepEqual(a.byProject.carbonshift, { billedUsd: 10.5, workloadUsd: 4, totalUsd: 14.5 });
-  assert.deepEqual(a.byTag["env=prod"], { billedUsd: 0, workloadUsd: 4, totalUsd: 4 });
-  assert.deepEqual(a.unallocated, { billedUsd: 7.25, workloadUsd: 6, totalUsd: 13.25, pct: 47.75 });
+  // Allocation groups are arrays ({name, cost, billedUsd, workloadUsd, pct}).
+  const byName = (rows) => Object.fromEntries(rows.map((r) => [r.name, r]));
+  assert.deepEqual(byName(a.byTeam).platform, { name: "platform", cost: 14.5, billedUsd: 10.5, workloadUsd: 4, pct: 52.25 });
+  assert.deepEqual(byName(a.byProject).carbonshift, { name: "carbonshift", cost: 14.5, billedUsd: 10.5, workloadUsd: 4, pct: 52.25 });
+  assert.deepEqual(byName(a.byTag)["env=prod"], { name: "env=prod", cost: 4, billedUsd: 0, workloadUsd: 4, pct: 14.41 });
+  assert.deepEqual(a.unallocated, { billedUsd: 7.25, workloadUsd: 6, totalUsd: 13.25, cost: 13.25, pct: 47.75 });
   assert.equal(a.coveragePct, 52.25);
   assert.equal(a.lineCount, 3);
   assert.equal(a.workloadCount, 2);
@@ -298,7 +308,14 @@ test("allocationSummary: combines lines with the user's scheduled workloads", as
   await writeCollection("workloads", workloads);
   const a = await allocationSummary(userId);
   assert.equal(a.totals.totalUsd, 27.75); // 17.75 billed + 10 workload; other user's 100 excluded
-  assert.equal(a.byTeam.platform.totalUsd, 14.5);
+  assert.ok(Array.isArray(a.byTeam), "byTeam must be an array for the Allocation page (.map)");
+  assert.ok(Array.isArray(a.byProject), "byProject must be an array");
+  assert.ok(Array.isArray(a.byTag), "byTag must be an array");
+  const platform = a.byTeam.find((r) => r.name === "platform");
+  assert.equal(platform.cost, 14.5);
+  assert.equal(platform.billedUsd, 10.5);
+  assert.equal(platform.workloadUsd, 4);
   assert.equal(a.unallocated.totalUsd, 13.25);
+  assert.equal(a.unallocated.cost, 13.25); // cost alias the Allocation page reads
   assert.equal(a.coveragePct, 52.25);
 });

@@ -172,7 +172,7 @@ Candidate windows for a deferrable workload, best first (max 60 returned).
   "workloadId": "wl_...", "totalWindows": 42,
   "windows": [{ "region": "eu-west-2", "startISO": "...", "endISO": "...",
                 "cost": 0.3, "co2G": 120, "greenScore": 100, "costScore": 100, "carbonScore": 100 }],
-  "carbon": { "eu-west-2": { "intensity": 100, "source": "live-uk" }, "...": { "intensity": null, "source": "unavailable" } },
+  "carbon": { "eu-west-2": { "intensity": 44, "source": "live-uk" }, "...": { "intensity": null, "source": "unavailable" } },
   "liveAvailable": true, "liveErrors": []
 }
 ```
@@ -223,7 +223,7 @@ Alert types: `budget-warning`, `budget-exceeded`, `rescheduled`.
   "daily": [{ "date": "2026-12-29", "cost": 0.3, "co2Avoided": 120 }],
   "budgets": { "moneyBudgetUsd": 50, "carbonBudgetKg": 25, "usage": { "moneyUsed": 1.8, "carbonKgUsed": 0.42 } },
   "org": { "companyName": "Acme Corp", "department": "Platform Engineering" },
-  "carbon": { "values": { "eu-west-2": { "intensity": 100, "source": "live-uk" } }, "liveAvailable": true, "liveErrors": [] }
+  "carbon": { "values": { "eu-west-2": { "intensity": 44, "source": "live-uk" } }, "liveAvailable": true, "liveErrors": [] }
 }
 ```
 

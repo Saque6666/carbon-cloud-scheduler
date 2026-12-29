@@ -266,6 +266,23 @@ main.wrap { padding-top: 28px; padding-bottom: 64px; min-height: 60vh; }
 .prose { max-width: 780px; }
 .prose h2 { margin-top: 26px; }
 .install-banner { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--paper); color: var(--ink); border: 1px solid var(--gold); border-radius: 8px; padding: 12px 16px; display: flex; gap: 10px; align-items: center; z-index: 100; box-shadow: 0 8px 24px rgba(0,0,0,0.18); max-width: 92vw; flex-wrap: wrap; }
+
+/* The rule above sets display:flex, which beats the browser's default
+   [hidden] styling — without this, the banner could never be hidden: it
+   stayed visible on every page even after "Not now", and overlapped
+   content. This rule restores the hidden behaviour. */
+.install-banner[hidden] { display: none; }
+
+/* While the banner is visible, keep the page bottom clear of it so it
+   never overlaps hero text, card values or footer links. */
+body.has-install-banner { padding-bottom: 84px; }
+
+/* In-page dialogs (delete account, snooze) — no native prompt()/confirm(),
+   which some browsers and test harnesses cannot interact with. */
+.modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); display: flex; align-items: center; justify-content: center; z-index: 200; padding: 16px; }
+.modal-backdrop[hidden] { display: none; }
+.modal-card { background: var(--paper); color: var(--ink); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px 22px; max-width: 440px; width: 100%; box-shadow: 0 16px 48px rgba(0, 0, 0, 0.30); }
+.modal-card h3 { margin-top: 0; }
 .toast { position: fixed; bottom: 16px; right: 16px; background: var(--ink); color: #fff; border: 1px solid var(--gold); border-radius: 8px; padding: 12px 16px; z-index: 100; opacity: 0; pointer-events: none; transition: opacity 0.2s; max-width: 90vw; }
 .toast.show { opacity: 1; }
 .window-best { border: 2px solid var(--gold); background: var(--gold-soft); }
@@ -282,6 +299,7 @@ main.wrap { padding-top: 28px; padding-bottom: 64px; min-height: 60vh; }
 .status-history { margin: 8px 0 0; padding-left: 18px; font-size: 0.85rem; color: var(--muted); }
 .status-history-wrap { margin-top: 10px; font-size: 0.88rem; }
 .status-history-wrap summary { cursor: pointer; font-weight: 600; }
+.rec-note { border-left: 3px solid var(--gold); background: var(--gold-soft); padding: 8px 12px; border-radius: 0 var(--radius) var(--radius) 0; font-size: 0.9rem; }
 
 /* Threshold chips */
 .chip { display: inline-block; border: 1px solid var(--line); border-radius: 999px; padding: 1px 9px; font-size: 0.78rem; font-weight: 600; }

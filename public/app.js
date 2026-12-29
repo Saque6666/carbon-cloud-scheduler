@@ -45,6 +45,18 @@ function fmtMoney(n) {
   return "$" + Number(n || 0).toFixed(2);
 }
 
+// Normalise a breakdown to an array of rows. The APIs return arrays, but
+// an object map here used to throw "rows.map is not a function" and surface
+// as raw error text in the UI — never let a shape drift do that again.
+function toRows(rows) {
+  if (Array.isArray(rows)) return rows;
+  if (rows && typeof rows === "object") {
+    return Object.entries(rows).map(([name, v]) =>
+      v && typeof v === "object" ? { name, ...v } : { name, cost: v });
+  }
+  return [];
+}
+
 function regionLabel(id) {
   return {
     "ap-south-1": "ap-south-1 · Mumbai", "eu-west-1": "eu-west-1 · Ireland",
@@ -320,9 +332,10 @@ async function initExplorer() {
     </div>
     <p class="muted small">Invoice: ${billing.invoice ? `${fmtMoney(billing.invoice.total)} · diff ${fmtMoney(billing.invoice.diffUsd)} · ${billing.invoice.reconciled ? "reconciled" : "not reconciled"}` : "no invoice reconciliation available"} · ${fresh.lastImportAt ? `Last import ${fmtDate(fresh.lastImportAt)} (${esc(fresh.lastSource || "")} · ${fresh.linesCount || 0} lines)` : "No import recorded yet."}</p>`;
     const breakdownTable = (title, rows, key) => {
-      if (!rows || rows.length === 0) return `<h3>${title}</h3><p class="muted">No ${title.toLowerCase()} data for this period.</p>`;
+      const list = toRows(rows);
+      if (list.length === 0) return `<h3>${title}</h3><p class="muted">No ${title.toLowerCase()} data for this period.</p>`;
       return `<h3>${title}</h3><div class="table-wrap"><table class="table"><thead><tr><th>${key}</th><th class="num">Cost</th><th class="num">Share</th></tr></thead><tbody>
-      ${rows.map((r) => `<tr><td>${esc(r.name || r.team || r.region || r.service || r.tag || "")}</td><td class="num">${fmtMoney(r.cost)}</td><td class="num">${r.pct === undefined ? "—" : Number(r.pct).toFixed(1) + "%"}</td></tr>`).join("")}</tbody></table></div>`;
+      ${list.map((r) => `<tr><td>${esc(r.name || r.team || r.region || r.service || r.tag || "")}</td><td class="num">${fmtMoney(r.cost)}</td><td class="num">${r.pct === undefined ? "—" : Number(r.pct).toFixed(1) + "%"}</td></tr>`).join("")}</tbody></table></div>`;
     };
     breakdownBox.innerHTML = breakdownTable("By service", billing.byService, "Service")
       + breakdownTable("By region", billing.byRegion, "Region")
@@ -343,8 +356,11 @@ async function initExplorer() {
     if (teamEl) teamEl.value = f.team;
     if (serviceEl) serviceEl.value = f.service;
   } catch (e) {
-    summaryBox.innerHTML = `<div class="empty-state"><p><strong>Billing is not connected.</strong></p><p>${esc(e.message)}</p><p class="muted small">Connect AWS billing (CUR/FOCUS) in Settings — read-only, 5-minute setup — and billing lines will appear here. Workloads below still work on live grid data and real AWS prices.</p></div>`;
-    breakdownBox.innerHTML = `<p class="muted">No billing breakdown — billing is not connected.</p>`;
+    // Never show raw error text (e.g. a JS TypeError) in the UI — the
+    // summary says what to do next; the technical detail goes to the console.
+    console.error("Billing summary failed:", e);
+    summaryBox.innerHTML = `<div class="empty-state"><p><strong>Billing could not be loaded.</strong></p><p>Something went wrong reading your billing data. Try reloading the page; if it keeps happening, re-connect billing in Settings.</p><p class="muted small">Workloads below still work on live grid data and real AWS prices.</p></div>`;
+    breakdownBox.innerHTML = `<p class="muted">No billing breakdown — billing could not be loaded.</p>`;
   }
   renderFreshness(document.querySelector("[data-freshness]"), { billing });
 
@@ -471,9 +487,10 @@ async function initWorkloadDetail() {
 // --- Allocation ---------------------------------------------------------------
 async function initAllocation() {
   const renderRows = (rows, key) => {
-    if (!rows || rows.length === 0) return `<p class="muted">No data — nothing attributed yet.</p>`;
+    const list = toRows(rows);
+    if (list.length === 0) return `<p class="muted">No data — nothing attributed yet.</p>`;
     return `<div class="table-wrap"><table class="table"><thead><tr><th>${key}</th><th class="num">Cost</th><th class="num">CO₂</th><th class="num">Share</th></tr></thead><tbody>
-    ${rows.map((r) => `<tr><td>${esc(r.name || r.team || r.project || r.tag || "")}</td><td class="num">${fmtMoney(r.cost)}</td><td class="num">${r.co2Kg === undefined ? "—" : Number(r.co2Kg).toFixed(2) + " kg"}</td><td class="num">${r.pct === undefined ? "—" : Number(r.pct).toFixed(1) + "%"}</td></tr>`).join("")}</tbody></table></div>`;
+    ${list.map((r) => `<tr><td>${esc(r.name || r.team || r.project || r.tag || "")}</td><td class="num">${fmtMoney(r.cost)}</td><td class="num">${r.co2Kg === undefined ? "—" : Number(r.co2Kg).toFixed(2) + " kg"}</td><td class="num">${r.pct === undefined ? "—" : Number(r.pct).toFixed(1) + "%"}</td></tr>`).join("")}</tbody></table></div>`;
   };
   try {
     const d = await api("/api/allocation");
@@ -509,24 +526,35 @@ function curveSVG(curve) {
   });
   const line = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
   const chosenPt = pts.find((p) => p.chosen);
-  return `<svg class="rec-curve-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Forecast carbon intensity curve, chosen slot highlighted"><polyline points="${line}" fill="none" stroke="#1A1A1A" stroke-width="1.5"/>${pts.map((p) => `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${p.chosen ? 5 : 2.5}" fill="${p.chosen ? "#C9A227" : "#8A8A8A"}"><title>${esc(p.hour || "")}</title></circle>`).join("")}${chosenPt ? `<line x1="${chosenPt.x.toFixed(1)}" y1="${pad}" x2="${chosenPt.x.toFixed(1)}" y2="${H - pad}" stroke="#C9A227" stroke-width="1.5" stroke-dasharray="3 3"/>` : ""}</svg>`;
+  return `<svg class="rec-curve-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Forecast carbon intensity curve, chosen slot highlighted"><polyline points="${line}" fill="none" stroke="#1A1A1A" stroke-width="1.5"/>${pts.map((p) => `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${p.chosen ? 5 : 2.5}" fill="${p.chosen ? "#C9A227" : "#8A8A8A"}"><title>${esc(fmtDate(p.hour))}</title></circle>`).join("")}${chosenPt ? `<line x1="${chosenPt.x.toFixed(1)}" y1="${pad}" x2="${chosenPt.x.toFixed(1)}" y2="${H - pad}" stroke="#C9A227" stroke-width="1.5" stroke-dasharray="3 3"/>` : ""}</svg>`;
 }
 
 function recommendationCardHTML(r) {
   const w = r.window || {};
+  // Every timestamp on the card is human-readable in the user's timezone —
+  // never a raw ISO string like "2027-01-01T09:44:34.147Z".
   const history = Array.isArray(r.statusHistory) && r.statusHistory.length
-    ? `<ul class="status-history">${r.statusHistory.map((h) => `<li>${esc(h.at || "")} — ${esc(h.status || "")}${h.note ? ` — ${esc(h.note)}` : ""}</li>`).join("")}</ul>`
+    ? `<ul class="status-history">${r.statusHistory.map((h) => `<li>${esc(fmtDate(h.at))} — ${esc(h.status || h.action || "")}${h.note ? ` — ${esc(h.note)}` : ""}</li>`).join("")}</ul>`
     : `<p class="muted small">No status history yet.</p>`;
+  // A zero saving and a flat curve are real answers, not missing data:
+  // explain them instead of showing $0.00 / 0 kg and a meaningless flat
+  // row of dots with no context.
+  const zeroNote = r.zeroSavingReason
+    ? `<p class="rec-note">${esc(r.zeroSavingReason)}</p>` : "";
+  const curveNote = r.curveFlat && r.curveBasis
+    ? `<p class="muted small">${esc(r.curveBasis)}</p>` : "";
   return `<article class="rec-card" data-workload-id="${esc(r.workloadId || "")}">
 <h3>${esc(r.workloadName || r.workloadId || "Workload")}</h3>
-<p class="workload-meta">${esc(w.region || "")} · ${esc(r.chosenStart || w.startISO || "")}${w.endISO ? ` → ${esc(w.endISO)}` : ""}</p>
+<p class="workload-meta">${esc(w.region || "")} · ${esc(fmtDate(r.chosenStart || w.startISO))}${w.endISO ? ` → ${esc(fmtDate(w.endISO))}` : ""}</p>
 <div class="rec-curve" data-curve>${curveSVG(r.curve)}</div>
+${curveNote}
 <div class="rec-figures">
 <div class="rec-figure"><span class="rec-figure-label">$ saved</span><span class="rec-figure-value" data-money-saved>${typeof r.moneySaved === "number" ? fmtMoney(r.moneySaved) : "—"}</span></div>
 <div class="rec-figure"><span class="rec-figure-label">kgCO2e saved</span><span class="rec-figure-value" data-co2-saved>${typeof r.co2AvoidedG === "number" ? (r.co2AvoidedG / 1000).toFixed(3) + " kgCO2e" : "—"}</span></div>
 </div>
+${zeroNote}
 <p class="muted small">${esc(r.savingsBasis || "Savings vs running now.")}${r.marginalNote ? ` ${esc(r.marginalNote)}` : ""}</p>
-<p><strong>Deadline:</strong> ${esc(r.deadline || "—")} · <strong>Fallback:</strong> ${esc(r.fallback || "Run now if the forecast fails.")}</p>
+<p><strong>Deadline:</strong> ${esc(fmtDate(r.deadline))} · <strong>Fallback:</strong> ${esc(r.fallback || "Run now if the forecast fails.")}</p>
 <p class="muted small">Confidence: ${esc(r.confidence || "—")} · Owner: ${esc(r.owner || "—")} · Status: ${esc(r.status || "pending")}</p>
 <div class="row-actions">
 <button class="btn btn-gold btn-sm" data-rec-accept="${esc(r.workloadId || "")}">Accept</button>
@@ -548,6 +576,36 @@ async function initRecommendations() {
       return;
     }
     box.innerHTML = recs.map(recommendationCardHTML).join("");
+    // Snooze — in-page date dialog, not a native prompt().
+    const snoozeModal = document.getElementById("snooze-modal");
+    const snoozeForm = document.getElementById("snooze-form");
+    const snoozeErr = document.getElementById("snooze-error");
+    let snoozeWorkloadId = null;
+    const closeSnoozeModal = () => { if (snoozeModal) snoozeModal.hidden = true; snoozeWorkloadId = null; };
+    document.getElementById("snooze-cancel")?.addEventListener("click", closeSnoozeModal);
+    snoozeModal?.addEventListener("click", (e) => { if (e.target === snoozeModal) closeSnoozeModal(); });
+    snoozeForm?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const until = new FormData(e.target).get("until");
+      if (!snoozeWorkloadId || !until) return;
+      try {
+        await api(`/api/recommendations/${encodeURIComponent(snoozeWorkloadId)}/snooze`, { method: "POST", body: { until } });
+        toast(`Snoozed until ${until}`);
+        closeSnoozeModal();
+        location.reload();
+      } catch (err) {
+        if (snoozeErr) { snoozeErr.textContent = err.message; snoozeErr.hidden = false; }
+        else toast(err.message);
+      }
+    });
+    const openSnoozeModal = (workloadId) => {
+      snoozeWorkloadId = workloadId;
+      if (snoozeErr) snoozeErr.hidden = true;
+      if (snoozeForm) snoozeForm.reset();
+      const untilInput = document.getElementById("snooze-until");
+      if (untilInput) untilInput.min = new Date().toISOString().slice(0, 10);
+      if (snoozeModal) { snoozeModal.hidden = false; untilInput?.focus(); }
+    };
     const reload = () => location.reload();
     box.querySelectorAll("[data-rec-accept]").forEach((b) => b.addEventListener("click", async () => {
       b.disabled = true;
@@ -559,12 +617,8 @@ async function initRecommendations() {
       try { await api(`/api/recommendations/${encodeURIComponent(b.dataset.recDismiss)}/dismiss`, { method: "POST" }); toast("Recommendation dismissed"); reload(); }
       catch (e) { toast(e.message); b.disabled = false; }
     }));
-    box.querySelectorAll("[data-rec-snooze]").forEach((b) => b.addEventListener("click", async () => {
-      const until = prompt("Snooze until (YYYY-MM-DD)?", new Date(Date.now() + 24 * 3600_000).toISOString().slice(0, 10));
-      if (!until) return;
-      b.disabled = true;
-      try { await api(`/api/recommendations/${encodeURIComponent(b.dataset.recSnooze)}/snooze`, { method: "POST", body: { until } }); toast(`Snoozed until ${until}`); reload(); }
-      catch (e) { toast(e.message); b.disabled = false; }
+    box.querySelectorAll("[data-rec-snooze]").forEach((b) => b.addEventListener("click", () => {
+      openSnoozeModal(b.dataset.recSnooze);
     }));
   } catch (e) {
     box.innerHTML = apiErrorHTML(e, "recommendations");
@@ -780,21 +834,43 @@ async function initMethodology() {
 
 // --- Settings -----------------------------------------------------------------------
 async function initSettings() {
-  try {
-    const { user } = await api("/api/auth/me");
-    document.getElementById("profile-name").value = user.name;
-    document.getElementById("profile-region").value = user.defaultRegion;
+  // Load the profile; retry once, then say so in the form itself — a silent
+  // failure used to leave the Name field empty and the timezone on UTC with
+  // no sign anything had gone wrong.
+  const profileErr = document.getElementById("profile-error");
+  let me = null;
+  for (let attempt = 0; attempt < 2 && !me; attempt++) {
+    try {
+      ({ user: me } = await api("/api/auth/me"));
+    } catch (e) {
+      if (attempt === 1) {
+        if (profileErr) { profileErr.textContent = `Could not load your profile: ${e.message} — reload the page to try again.`; profileErr.hidden = false; }
+        toast(e.message);
+      }
+    }
+  }
+  if (me) {
+    document.getElementById("profile-name").value = me.name || "";
+    document.getElementById("profile-region").value = me.defaultRegion || "ap-southeast-1";
     const tzSel = document.getElementById("profile-timezone");
-    if (tzSel) tzSel.value = user.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone;
-    userTimezone = user.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone;
-  } catch (e) { toast(e.message); }
+    if (tzSel) tzSel.value = me.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone;
+    userTimezone = me.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone;
+  }
   document.getElementById("profile-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const errEl = document.getElementById("profile-error");
+    if (errEl) errEl.hidden = true;
     const fd = new FormData(e.target);
     try {
-      await api("/api/auth/me", { method: "PUT", body: { name: fd.get("name"), defaultRegion: fd.get("defaultRegion") } });
+      // The timezone select has a name="timezone" field — it must be sent,
+      // or the saved timezone can never change from Settings.
+      await api("/api/auth/me", { method: "PUT", body: { name: fd.get("name"), defaultRegion: fd.get("defaultRegion"), timezone: fd.get("timezone") } });
+      userTimezone = fd.get("timezone") || userTimezone;
       toast("Profile saved");
-    } catch (err) { toast(err.message); }
+    } catch (err) {
+      if (errEl) { errEl.textContent = err.message; errEl.hidden = false; }
+      else toast(err.message);
+    }
   });
   try {
     const { org } = await api("/api/org");
@@ -892,13 +968,32 @@ async function initSettings() {
     try { await api("/api/settings/reset-sample", { method: "POST" }); toast("Example workflows reset"); }
     catch (e) { toast(e.message); }
   });
-  document.getElementById("delete-account-btn").addEventListener("click", async () => {
-    const password = prompt("This permanently deletes your account and all its data. Enter your password to confirm:");
-    if (password === null) return;
+  // Delete account — in-page password-confirmation dialog, not a native
+  // prompt() (some browsers and test harnesses cannot type into one).
+  const deleteModal = document.getElementById("delete-account-modal");
+  const deleteForm = document.getElementById("delete-account-form");
+  const deleteErr = document.getElementById("delete-account-error");
+  const closeDeleteModal = () => { if (deleteModal) deleteModal.hidden = true; };
+  document.getElementById("delete-account-btn").addEventListener("click", () => {
+    if (deleteErr) deleteErr.hidden = true;
+    if (deleteForm) deleteForm.reset();
+    if (deleteModal) {
+      deleteModal.hidden = false;
+      document.getElementById("delete-account-password")?.focus();
+    }
+  });
+  document.getElementById("delete-account-cancel")?.addEventListener("click", closeDeleteModal);
+  deleteModal?.addEventListener("click", (e) => { if (e.target === deleteModal) closeDeleteModal(); });
+  deleteForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const password = new FormData(e.target).get("password");
     try {
       await api("/api/auth/delete-account", { method: "POST", body: { password } });
       location.href = "/";
-    } catch (e) { toast(e.message); }
+    } catch (err) {
+      if (deleteErr) { deleteErr.textContent = err.message; deleteErr.hidden = false; }
+      else toast(err.message);
+    }
   });
   loadFreshness(document.querySelector("[data-freshness]"));
 }
@@ -1037,11 +1132,15 @@ function initInstall() {
   function dismiss() {
     try { localStorage.setItem(DISMISSED_KEY, String(Date.now())); } catch { /* private mode */ }
     if (banner) banner.hidden = true;
+    document.body.classList.remove("has-install-banner");
   }
   window.addEventListener("beforeinstallprompt", (e) => {
     e.preventDefault();
     deferred = e;
-    if (banner && !dismissedRecently()) banner.hidden = false;
+    if (banner && !dismissedRecently()) {
+      banner.hidden = false;
+      document.body.classList.add("has-install-banner");
+    }
   });
   document.getElementById("install-btn")?.addEventListener("click", async () => {
     if (!deferred) return;
@@ -1068,6 +1167,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // URLs, but the old pages still render through the same inits).
   if (page === "overview" || page === "dashboard") initOverview();
   if (page === "explorer" || page === "workloads") initExplorer();
+  if (page === "allocation") initAllocation();
   if (page === "workload-detail") initWorkloadDetail();
   if (page === "recommendations" || page === "schedule") initRecommendations();
   if (page === "budgets" || page === "alerts") initBudgetsAlerts();

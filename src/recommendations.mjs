@@ -23,6 +23,19 @@ function isoNow(now) {
   return (now instanceof Date ? now : new Date(now || Date.now())).toISOString();
 }
 
+// Human-readable UTC timestamp for text the server generates itself (e.g.
+// a status-history note): "30 Dec 2026, 05:51 UTC". The browser renders
+// its own timestamps in the user's timezone; server text cannot, so it
+// uses UTC and says so.
+export function fmtUTC(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso ?? "");
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: "UTC", day: "numeric", month: "short", year: "numeric",
+    hour: "2-digit", minute: "2-digit", hour12: false,
+  }).format(d) + " UTC";
+}
+
 // Build a recommendation from the engine's candidate windows.
 // `windows` is the (best-first sorted) array from candidateWindows();
 // `baseline` is the run-now baseline (windows.baseline when omitted).
@@ -78,12 +91,35 @@ export function buildRecommendation(workload, windows, baseline, opts = {}) {
     confidence = "medium";
   }
 
+  // A zero saving is a real answer, not a missing one: the best window is
+  // right now (or within rounding of it), so waiting gains nothing. Say so
+  // on the card instead of showing $0.00 / 0 kg with no explanation.
+  const chosenStartMs = new Date(chosen.startISO).getTime();
+  const startsNow = chosenStartMs - now.getTime() < 60 * 60_000;
+  let zeroSavingReason = null;
+  if (Math.abs(moneySaved) < 0.005 && Math.abs(co2AvoidedG) < 0.5) {
+    zeroSavingReason = startsNow
+      ? "The best window is right now — the cheapest, lowest-carbon slot starts now, so waiting would not save money or carbon."
+      : "The best window saves less than a cent and less than a gram of CO₂ versus running now — effectively identical, so there is nothing to gain by waiting.";
+  }
+  // A flat curve is real too: a region whose live grid rate has no forecast
+  // variation over the window (e.g. France publishes a live rate with no
+  // forecast) scores every hour the same. Flag it so the card can explain
+  // the flat line instead of rendering a meaningless row of dots.
+  const intensities = curve.map((c) => Number(c.intensity) || 0);
+  const curveFlat = curve.length > 1 && new Set(intensities).size <= 1;
+  const flatIntensity = curveFlat ? intensities[0] : null;
+  const curveBasis = curveFlat
+    ? `Flat at ${flatIntensity} gCO₂/kWh — the live grid rate for ${chosen.region} does not vary over this window, so every hour scores the same.`
+    : null;
+
   return {
     workloadId: workload.id || null,
     workloadName: workload.name || null,
     window: { region: chosen.region, startISO: chosen.startISO, endISO: chosen.endISO },
     chosenStart: chosen.startISO,
     curve,
+    curveFlat, flatIntensity, curveBasis, zeroSavingReason,
     moneySaved,
     moneySavedPct,
     co2AvoidedG,
@@ -111,7 +147,7 @@ export function buildRecommendation(workload, windows, baseline, opts = {}) {
       {
         at: isoNow(now),
         action: "proposed",
-        note: `Proposed window in ${chosen.region} from ${chosen.startISO} — saves $${moneySaved.toFixed(2)} and ${co2AvoidedG} g CO₂ vs running now`,
+        note: `Proposed window in ${chosen.region} from ${fmtUTC(chosen.startISO)} — saves $${moneySaved.toFixed(2)} and ${co2AvoidedG} g CO₂ vs running now`,
       },
     ],
     snoozedUntil: null,
